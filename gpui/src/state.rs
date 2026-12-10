@@ -558,27 +558,35 @@ impl DictState {
         );
     }
 
-    /// Stop any active TTS clip that no longer matches the popup's current
-    /// content: a different text (new selection / new translation) OR a
-    /// different TTS key (options changed). Ended/Loading clips are left
-    /// alone (their stale affordance is already shown by the popup).
+    /// Stop any active TTS clip that no longer matches what its own slot
+    /// would speak: the source clip is compared with the popup's original
+    /// text, the translation clip with the translation it shows. A different
+    /// TTS key (options changed) invalidates both. Ended/Loading clips are
+    /// left alone (their stale affordance is already shown by the popup).
     ///
-    /// `text` / `tts_key` are compared independently — pass `None` to skip
-    /// a comparison. The two slots invalidate against the same inputs:
-    /// source matches the popup's original, translation matches its
-    /// translation. Callers reading the current text out of `popup_status`
-    /// pass it in directly; the popup passes the full tts key from
-    /// settings.
-    pub fn invalidate_tts_clips(&mut self, text: Option<&str>, tts_key: Option<&str>) {
-        self.playback_source.invalidate_on_change(text, tts_key);
+    /// Each text is compared independently — pass `None` to skip that slot,
+    /// which is what a translation result does: it cannot make the source
+    /// clip stale, and comparing them was stopping the audio the user was
+    /// listening to.
+    pub fn invalidate_tts_clips(
+        &mut self,
+        source: Option<&str>,
+        translation: Option<&str>,
+        tts_key: Option<&str>,
+    ) {
+        self.playback_source.invalidate_on_change(source, tts_key);
         self.playback_translation
-            .invalidate_on_change(text, tts_key);
+            .invalidate_on_change(translation, tts_key);
     }
 
     /// Convenience: invalidate using the current `settings.tts` key (for
     /// settings-driven invalidation from the Options panel).
-    pub fn invalidate_tts_clips_for_settings(&mut self, text: Option<&str>) {
+    pub fn invalidate_tts_clips_for_settings(
+        &mut self,
+        source: Option<&str>,
+        translation: Option<&str>,
+    ) {
         let key = crate::playback::tts_key(&self.quick_translate.tts);
-        self.invalidate_tts_clips(text, Some(&key));
+        self.invalidate_tts_clips(source, translation, Some(&key));
     }
 }

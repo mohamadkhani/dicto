@@ -1078,7 +1078,7 @@ fn voice_section(
                 toggle_state.update(cx, |s, cx| {
                     s.quick_translate.tts.enabled = !tts_on;
                     s.save_settings(cx);
-                    s.invalidate_tts_clips_for_settings(None);
+                    s.invalidate_tts_clips_for_settings(None, None);
                     cx.notify();
                 });
             },

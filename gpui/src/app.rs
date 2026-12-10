@@ -602,11 +602,10 @@ pub fn spawn_trigger_poll_loop(state: Entity<DictState>, cx: &mut gpui::App) {
                     }
                 }
 
-                // A new selection (or a re-trigger) makes any TTS clip
-                // speaking the previous selection stale — stop it. The
-                // clip text is the popup's original (translate) or the
-                // looked-up word (lookup); the translation slot is keyed
-                // to the same text either way.
+                // A new selection (or a re-trigger) replaces what BOTH slots
+                // would speak, so any clip still speaking the previous popup
+                // is stale — source and translation are compared against the
+                // new text on purpose.
                 let active_text = match (
                     s.quick_translate_engine.as_ref().map(|e| e.popup_status()),
                     s.word_lookup_engine.as_ref().map(|e| e.status()),
@@ -624,9 +623,9 @@ pub fn spawn_trigger_poll_loop(state: Entity<DictState>, cx: &mut gpui::App) {
                 };
                 if translate_now || lookup_job.is_some() {
                     if let Some(text) = active_text {
-                        s.invalidate_tts_clips(Some(&text), Some(&tts_key));
+                        s.invalidate_tts_clips(Some(&text), Some(&text), Some(&tts_key));
                     } else {
-                        s.invalidate_tts_clips(None, Some(&tts_key));
+                        s.invalidate_tts_clips(None, None, Some(&tts_key));
                     }
                 }
                 let lookup_triggered = translate_now || lookup_job.is_some();

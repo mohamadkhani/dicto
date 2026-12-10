@@ -843,4 +843,26 @@ mod tests {
         let _ = c.start_load("Hello world.".to_string(), None, None);
         assert!(c.highlight_range().is_none()); // Loading
     }
+
+    /// A clip is only invalidated by the text of the slot that owns it: a
+    /// translation result must not stop the source clip, which is what used
+    /// to happen when both slots were compared with the translation.
+    #[test]
+    fn invalidation_is_per_slot() {
+        let c = PlaybackController::default();
+        let _ = c.start_load("Source text.".to_string(), None, None);
+        *c.state.lock().unwrap() = PlaybackState::Playing { pos: 0.0 };
+
+        // A translation result skips this slot's text (`None`): the source
+        // clip speaks the selection, so it keeps playing.
+        c.invalidate_on_change(None, None);
+        assert!(matches!(
+            &*c.state.lock().unwrap(),
+            PlaybackState::Playing { .. }
+        ));
+
+        // Its own text changing still stops it.
+        c.invalidate_on_change(Some("ترجمه"), None);
+        assert!(matches!(&*c.state.lock().unwrap(), PlaybackState::Idle));
+    }
 }

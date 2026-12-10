@@ -316,7 +316,10 @@ pub(crate) fn spawn_translation(
             // The translation slot was speaking the PREVIOUS translation
             // (if any); a fresh translation is now in `popup_status`. Stop
             // the stale playing clip — Ended/Loading remain (their stale
-            // affordance is shown by the popup).
+            // affordance is shown by the popup). Only the translation slot
+            // is compared: the source clip speaks the selection, and this
+            // call used to hand the translation to it, which stopped audio
+            // the user was still listening to.
             let new_translation: String =
                 s.quick_translate_engine
                     .as_ref()
@@ -328,9 +331,9 @@ pub(crate) fn spawn_translation(
                     })
                     .unwrap_or_default();
             if !new_translation.is_empty() {
-                s.invalidate_tts_clips(Some(&new_translation), None);
+                s.invalidate_tts_clips(None, Some(&new_translation), None);
             } else {
-                s.invalidate_tts_clips(None, None);
+                s.invalidate_tts_clips(None, None, None);
             }
             cx.notify();
         });

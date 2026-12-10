@@ -339,7 +339,9 @@ impl OptionsPanel {
                         }
                     });
                     // A clip loaded with the old model is no longer correct.
-                    state.update(cx, |st, _cx| st.invalidate_tts_clips_for_settings(None));
+                    state.update(cx, |st, _cx| {
+                        st.invalidate_tts_clips_for_settings(None, None)
+                    });
                 }
             },
             window,
@@ -357,7 +359,9 @@ impl OptionsPanel {
                         st.quick_translate.tts.voice = id.to_string();
                     });
                     // A clip loaded with the old voice is no longer correct.
-                    state.update(cx, |st, _cx| st.invalidate_tts_clips_for_settings(None));
+                    state.update(cx, |st, _cx| {
+                        st.invalidate_tts_clips_for_settings(None, None)
+                    });
                 }
             },
             window,

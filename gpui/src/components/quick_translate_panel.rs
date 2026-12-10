@@ -792,7 +792,7 @@ fn run_tts_test(state: Entity<DictState>, cx: &mut gpui::App) {
                         s.quick_translate.tts.voice = String::new();
                     }
                     s.save_settings(cx);
-                    s.invalidate_tts_clips_for_settings(None);
+                    s.invalidate_tts_clips_for_settings(None, None);
                 }
 
                 let status = match (&result, &switched) {
@@ -1458,7 +1458,7 @@ pub(crate) fn tts_voice_picker_row(
                             // The checked clip used the old voice.
                             st.qt_tts_test = QtKeyTest::Idle;
                             st.save_settings(cx);
-                            st.invalidate_tts_clips_for_settings(None);
+                            st.invalidate_tts_clips_for_settings(None, None);
                         });
                     }),
                 },
@@ -1581,7 +1581,7 @@ pub(crate) fn tts_model_picker_row(
                     if voiceless {
                         s.quick_translate.tts.voice = String::new();
                     }
-                    s.invalidate_tts_clips_for_settings(None);
+                    s.invalidate_tts_clips_for_settings(None, None);
                     s.qt_free_note_tts =
                         Some(format!("Switched from {previous} to {model} (free)"));
                 }
