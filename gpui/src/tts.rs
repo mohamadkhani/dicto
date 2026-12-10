@@ -53,7 +53,7 @@ pub(crate) fn synthesize_bytes(
     if let Some(tts) =
         tts.filter(|t| t.enabled && !t.api_key.is_empty() && ai_voice_speaks(lang_hint, t))
     {
-        match AiTtsClient::new(tts).synthesize(text) {
+        match AiTtsClient::new(tts).synthesize(text, lang_hint) {
             Ok(bytes) => {
                 info!(model = %tts.model, voice = %tts.voice, "tts: synthesized via AI");
                 return Ok(bytes);
@@ -137,14 +137,11 @@ impl AiTtsClient {
     }
 
     /// POST the text to `/audio/speech` and return the raw audio bytes.
-    /// We request MP3 (universally decodable by rodio) at a comfortable rate.
-    fn synthesize(&self, text: &str) -> anyhow::Result<Vec<u8>> {
-        let body = serde_json::json!({
-            "model": self.model,
-            "voice": self.voice,
-            "input": text,
-            "response_format": "mp3",
-        });
+    /// MP3 is requested because rodio decodes it everywhere; the one model
+    /// that only emits PCM16 (`gemini-3.1-flash-tts-preview`) answers with
+    /// headerless samples, so those get a WAV header before playback.
+    fn synthesize(&self, text: &str, lang_hint: Option<&str>) -> anyhow::Result<Vec<u8>> {
+        let body = speech_body(&self.model, &self.voice, lang_hint, text);
         let resp = self
             .client
             .post(&self.endpoint)
@@ -161,15 +158,142 @@ impl AiTtsClient {
         if bytes.is_empty() {
             anyhow::bail!("tts: API returned empty audio");
         }
-        Ok(bytes)
+        Ok(if is_pcm_only_model(&self.model) {
+            wav_from_pcm16(&bytes, PCM_SAMPLE_RATE, PCM_CHANNELS)
+        } else {
+            bytes
+        })
     }
+}
+
+/// Gemini's native TTS models are reachable through the same
+/// `/audio/speech` route, but they take a voice **object**
+/// (`{"name": …, "languageCode": …}`) rather than a bare voice name, and the
+/// `languageCode` has to match the text being spoken.
+///
+/// See <https://docs.avalai.ir/en/api-reference/audio> ("Gemini 3.8 TTS") and
+/// <https://docs.avalai.ir/en/providers/google> ("Voices and Languages").
+fn is_gemini_tts(model: &str) -> bool {
+    let lower = model.to_lowercase();
+    lower.contains("gemini") && lower.contains("tts")
+}
+
+/// `gemini-3.1-flash-tts-preview` is the only speech model that rejects MP3:
+/// it returns raw PCM16 (24 kHz, mono) and must be asked for `pcm`.
+fn is_pcm_only_model(model: &str) -> bool {
+    model.to_lowercase().contains("gemini-3.1-flash-tts")
+}
+
+/// Gemini emits headerless PCM16 at 24 kHz mono.
+const PCM_SAMPLE_RATE: u32 = 24_000;
+const PCM_CHANNELS: u16 = 1;
+
+/// The `/audio/speech` request body.
+///
+/// Kept separate from the HTTP call so the shape can be asserted in tests:
+/// Gemini needs a voice object with a language code, every other
+/// OpenAI-compatible provider gets the plain voice string it documents.
+fn speech_body(
+    model: &str,
+    voice: &str,
+    lang_hint: Option<&str>,
+    input: &str,
+) -> serde_json::Value {
+    let response_format = if is_pcm_only_model(model) {
+        "pcm"
+    } else {
+        "mp3"
+    };
+    let voice = if is_gemini_tts(model) {
+        serde_json::json!({
+            "name": voice,
+            "languageCode": language_code(lang_hint),
+        })
+    } else {
+        serde_json::json!(voice)
+    };
+    serde_json::json!({
+        "model": model,
+        "voice": voice,
+        "input": input,
+        "response_format": response_format,
+    })
+}
+
+/// BCP-47 `languageCode` for the text being spoken.
+///
+/// The popup hands us a bare ISO-639-1 tag (`"fa"`, `"en"`), because that is
+/// what the platform voices want; Gemini wants a regional tag. A hint that
+/// already carries a region is passed through untouched, and an unknown
+/// language falls back to `en-US` — Gemini detects the spoken language on its
+/// own, so the code only needs to pair the voice with it.
+fn language_code(lang_hint: Option<&str>) -> String {
+    let Some(hint) = lang_hint.map(str::trim).filter(|h| !h.is_empty()) else {
+        return "en-US".to_string();
+    };
+    if hint.len() >= 5 && hint.contains('-') {
+        return hint.to_string();
+    }
+    let mapped = match hint.to_lowercase().as_str() {
+        "fa" => "fa-IR",
+        "en" => "en-US",
+        "ar" => "ar-EG",
+        "bn" => "bn-BD",
+        "de" => "de-DE",
+        "es" => "es-ES",
+        "fr" => "fr-FR",
+        "hi" => "hi-IN",
+        "id" => "id-ID",
+        "it" => "it-IT",
+        "ja" => "ja-JP",
+        "ko" => "ko-KR",
+        "mr" => "mr-IN",
+        "nl" => "nl-NL",
+        "pl" => "pl-PL",
+        "pt" => "pt-BR",
+        "ro" => "ro-RO",
+        "ru" => "ru-RU",
+        "ta" => "ta-IN",
+        "te" => "te-IN",
+        "th" => "th-TH",
+        "tr" => "tr-TR",
+        "uk" => "uk-UA",
+        "vi" => "vi-VN",
+        "zh" => "cmn-CN",
+        _ => "en-US",
+    };
+    mapped.to_string()
+}
+
+/// Wrap headerless 16-bit PCM in a RIFF/WAVE header so `rodio` can decode it.
+fn wav_from_pcm16(pcm: &[u8], sample_rate: u32, channels: u16) -> Vec<u8> {
+    const HEADER_LEN: usize = 44;
+    let block_align = channels * 2;
+    let byte_rate = sample_rate * u32::from(block_align);
+    let data_len = u32::try_from(pcm.len()).unwrap_or(u32::MAX);
+
+    let mut wav = Vec::with_capacity(HEADER_LEN + pcm.len());
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes()); // fmt chunk size
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    wav.extend_from_slice(&channels.to_le_bytes());
+    wav.extend_from_slice(&sample_rate.to_le_bytes());
+    wav.extend_from_slice(&byte_rate.to_le_bytes());
+    wav.extend_from_slice(&block_align.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_len.to_le_bytes());
+    wav.extend_from_slice(pcm);
+    wav
 }
 
 /// Verify the AI TTS configuration by synthesizing one short clip without
 /// playing it. Returns the clip size on success. Used by the settings
 /// tab's [Test] button to catch wrong keys/URLs at configuration time.
 pub fn test_synthesis(tts: &TtsSettings) -> anyhow::Result<usize> {
-    let bytes = AiTtsClient::new(tts).synthesize("This is a test.")?;
+    let bytes = AiTtsClient::new(tts).synthesize("This is a test.", None)?;
     Ok(bytes.len())
 }
 
@@ -301,5 +425,56 @@ mod tests {
         assert!(ai_voice_speaks(Some("en-US"), &tts));
         assert!(!ai_voice_speaks(Some("fa"), &tts));
         assert!(!ai_voice_speaks(Some("fa-IR"), &tts));
+    }
+
+    #[test]
+    fn gemini_voices_are_sent_as_an_object_with_a_language_code() {
+        let body = speech_body("google/gemini-3.8-flash-tts", "Zephyr", Some("fa"), "سلام");
+        assert_eq!(body["voice"]["name"], "Zephyr");
+        assert_eq!(body["voice"]["languageCode"], "fa-IR");
+        assert_eq!(body["response_format"], "mp3");
+    }
+
+    #[test]
+    fn other_providers_keep_the_plain_voice_string() {
+        let body = speech_body("gpt-audio-1.5", "coral", Some("fa"), "سلام");
+        assert_eq!(body["voice"], "coral");
+        assert_eq!(body["response_format"], "mp3");
+    }
+
+    #[test]
+    fn a_regional_hint_is_passed_through_untouched() {
+        assert_eq!(language_code(Some("en-GB")), "en-GB");
+        assert_eq!(language_code(Some("fa")), "fa-IR");
+        assert_eq!(language_code(Some("")), "en-US");
+        assert_eq!(language_code(None), "en-US");
+        assert_eq!(language_code(Some("xx")), "en-US");
+    }
+
+    #[test]
+    fn the_31_preview_model_asks_for_pcm() {
+        let body = speech_body(
+            "google/gemini-3.1-flash-tts-preview",
+            "Zephyr",
+            Some("en"),
+            "hi",
+        );
+        assert_eq!(body["response_format"], "pcm");
+        assert_eq!(body["voice"]["languageCode"], "en-US");
+    }
+
+    #[test]
+    fn pcm_bytes_are_wrapped_in_a_decodable_wav_header() {
+        let pcm = vec![0u8; 48];
+        let wav = wav_from_pcm16(&pcm, PCM_SAMPLE_RATE, PCM_CHANNELS);
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(&wav[36..40], b"data");
+        assert_eq!(u32::from_le_bytes(wav[4..8].try_into().unwrap()), 36 + 48);
+        assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 24_000);
+        assert_eq!(u16::from_le_bytes(wav[22..24].try_into().unwrap()), 1);
+        assert_eq!(u16::from_le_bytes(wav[34..36].try_into().unwrap()), 16);
+        assert_eq!(u32::from_le_bytes(wav[40..44].try_into().unwrap()), 48);
+        assert_eq!(wav.len(), 44 + pcm.len());
     }
 }
