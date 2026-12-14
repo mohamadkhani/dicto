@@ -864,6 +864,7 @@ fn window_calls_banner(state: &Entity<DictState>, cx: &Context<DictApp>) -> gpui
 /// settings.toml (same pattern as [`window_calls_banner`]).
 fn ai_setup_banner(state: &Entity<DictState>, cx: &Context<DictApp>) -> gpui::AnyElement {
     let dismiss_state = state.clone();
+    let later_state = state.clone();
     let configure_state = state.clone();
 
     h_flex()
@@ -891,7 +892,7 @@ fn ai_setup_banner(state: &Entity<DictState>, cx: &Context<DictApp>) -> gpui::An
                         .text_color(colors::text_secondary())
                         .child(SharedString::from(
                             "Quick Translate is one key away — translate selected \
-                             text anywhere and hear it read aloud.",
+                             text anywhere.",
                         )),
                 ),
         )
@@ -922,6 +923,25 @@ fn ai_setup_banner(state: &Entity<DictState>, cx: &Context<DictApp>) -> gpui::An
                                 cx.notify();
                             });
                             open_settings_dialog(configure_state.clone(), window, cx);
+                        })),
+                )
+                .child(
+                    div()
+                        .id("ai-setup-later")
+                        .cursor_pointer()
+                        .px(px(6.))
+                        .py(px(3.))
+                        .rounded(px(6.))
+                        .text_size(px(12.))
+                        .text_color(colors::text_secondary())
+                        .hover(|s| s.text_color(colors::text()))
+                        .child("Later")
+                        .on_click(cx.listener(move |_this, _ev, _window, cx| {
+                            cx.update_entity(&later_state, |s, cx| {
+                                s.ai_setup_hint_dismissed = true;
+                                cx.notify();
+                            });
+                            let _ = mdict_rs::settings::set_ai_setup_hint_dismissed(true);
                         })),
                 )
                 .child(

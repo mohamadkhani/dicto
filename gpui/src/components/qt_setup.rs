@@ -19,13 +19,13 @@ use gpui::{
     AppContext as _, AsyncApp, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
     SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
-use gpui_component::{h_flex, v_flex};
+use gpui_component::input::{Input, InputState};
+use gpui_component::{Sizable as _, h_flex, v_flex};
 use mdict_rs::settings::providers::{self, PRESETS, ProviderPreset};
 
 use crate::colors;
 use crate::components::quick_translate_panel::{
-    divider, free_filter_segments, hint_line, input_row, model_picker_row, tts_model_picker_row,
-    tts_voice_picker_row,
+    divider, free_filter_segments, hint_line, input_row, tts_model_picker_row, tts_voice_picker_row,
 };
 use crate::state::{DictState, QtKeyTest};
 
@@ -76,6 +76,10 @@ pub struct SetupState {
     /// The last Test on the Connect step passed. Sticky: changing a model
     /// afterwards does not send the user back to the key step.
     pub connected: bool,
+    /// The key field is shown in plain text ("show" pressed).
+    pub show_key: bool,
+    /// The "What did Test just check?" explanation is open.
+    pub show_details: bool,
 }
 
 impl Default for SetupState {
@@ -88,6 +92,8 @@ impl Default for SetupState {
             probing: false,
             advanced: false,
             connected: false,
+            show_key: false,
+            show_details: false,
         }
     }
 }
@@ -383,24 +389,27 @@ fn net_row(state: &Entity<DictState>, setup: &SetupState) -> gpui::AnyElement {
         .items_center()
         .gap(px(2.))
         .p(px(2.))
-        .rounded(px(6.))
+        .rounded(px(8.))
         .border_1()
         .border_color(colors::border())
-        .bg(colors::bg());
+        .bg(colors::surface());
 
     for mode in [NetMode::Auto, NetMode::Global, NetMode::Iran] {
         let active = setup.net == mode;
         let state = state.clone();
         let mut segment = div()
             .id(SharedString::from(format!("qt-net-{}", mode.label())))
-            .px(px(8.))
-            .py(px(2.))
-            .rounded(px(4.))
+            .px(px(10.))
+            .py(px(4.))
+            .rounded(px(6.))
             .cursor_pointer()
             .text_size(px(11.))
             .child(SharedString::from(mode.label()));
+        // The mockup's switch is quiet: the active half is a step lighter
+        // than the group, not a primary-colored button. The primary color is
+        // reserved for actions.
         segment = if active {
-            segment.bg(colors::primary()).text_color(colors::bg())
+            segment.bg(colors::surface_alt()).text_color(colors::text())
         } else {
             segment
                 .text_color(colors::text_secondary())
@@ -476,20 +485,28 @@ fn stepper(current: SetupStep, connected: bool) -> gpui::AnyElement {
         } else {
             colors::text_secondary()
         };
-        let mut dot = div()
+        // A glyph in a fixed box: fill the width and center the text, so the
+        // number (or the tick) sits in the middle instead of its box origin.
+        let mark = if done {
+            "✓".to_string()
+        } else {
+            (ix + 1).to_string()
+        };
+        let dot = v_flex()
             .size(px(18.))
-            .items_center()
             .justify_center()
             .rounded(px(9.))
             .border_1()
             .border_color(color)
-            .text_size(px(10.))
-            .text_color(color);
-        if done {
-            dot = dot.child(SharedString::from("✓"));
-        } else {
-            dot = dot.child(SharedString::from((ix + 1).to_string()));
-        }
+            .child(
+                div()
+                    .w_full()
+                    .text_align(gpui::TextAlign::Center)
+                    .line_height(px(12.))
+                    .text_size(px(10.))
+                    .text_color(color)
+                    .child(SharedString::from(mark)),
+            );
         row = row.child(
             h_flex().items_center().gap(px(5.)).child(dot).child(
                 div()
@@ -539,6 +556,51 @@ fn choose_body(state: &Entity<DictState>, setup: &SetupState) -> gpui::AnyElemen
     .into_any_element()
 }
 
+/// Badge colors from the mockup: fill at 10%, border at 40%.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tone {
+    Ok,
+    Primary,
+    Warn,
+    Danger,
+    Muted,
+}
+
+fn tone_badge(text: &str, tone: Tone) -> gpui::AnyElement {
+    let (fg, bg) = match tone {
+        Tone::Ok => (colors::success(), colors::success()),
+        Tone::Primary => (colors::primary(), colors::primary()),
+        Tone::Warn => (colors::update(), colors::update()),
+        Tone::Danger => (colors::error(), colors::error()),
+        Tone::Muted => (colors::text_secondary(), colors::border()),
+    };
+    div()
+        .px(px(6.))
+        .py(px(1.))
+        .rounded(px(4.))
+        .border_1()
+        .border_color(bg.opacity(0.4))
+        .bg(bg.opacity(0.1))
+        .text_size(px(10.))
+        .text_color(fg)
+        .child(SharedString::from(text))
+        .into_any_element()
+}
+
+/// The product labels the mockup puts on each row.
+fn product_badges(id: &str) -> &'static [(&'static str, Tone)] {
+    match id {
+        "openrouter" => &[("Free models", Tone::Ok)],
+        "avalai" => &[
+            ("Works in Iran", Tone::Ok),
+            ("One key for both", Tone::Primary),
+        ],
+        "github" => &[("Free daily quota", Tone::Ok), ("Text only", Tone::Muted)],
+        "local" => &[("Private", Tone::Primary), ("No account", Tone::Muted)],
+        _ => &[],
+    }
+}
+
 fn provider_row(
     state: &Entity<DictState>,
     preset: &'static ProviderPreset,
@@ -555,19 +617,19 @@ fn provider_row(
             .text_color(colors::text())
             .child(SharedString::from(preset.name)),
     );
-    if reach == Some(dicto_translate::reach::Reach::Reachable) {
-        badges = badges.child(badge("✓ reachable", colors::success()));
-    } else if reach == Some(dicto_translate::reach::Reach::Blocked) {
-        badges = badges.child(badge("✕ blocked on your network", colors::error()));
-    } else if reach == Some(dicto_translate::reach::Reach::Unreachable) {
-        badges = badges.child(badge("no answer", colors::update()));
-    } else if probing {
-        badges = badges.child(badge("checking your network…", colors::text_secondary()));
+    // Product facts first, exactly as the mockup labels them: what the
+    // service offers, then whether it answers from here.
+    for (text, tone) in product_badges(preset.id) {
+        badges = badges.child(tone_badge(text, *tone));
     }
-    if preset.speaks() {
-        badges = badges.child(badge("speaks", colors::success()));
-    } else {
-        badges = badges.child(badge("text only", colors::text_secondary()));
+    if reach == Some(dicto_translate::reach::Reach::Reachable) {
+        badges = badges.child(tone_badge("✓ reachable", Tone::Ok));
+    } else if reach == Some(dicto_translate::reach::Reach::Blocked) {
+        badges = badges.child(tone_badge("✕ blocked on your network", Tone::Danger));
+    } else if reach == Some(dicto_translate::reach::Reach::Unreachable) {
+        badges = badges.child(tone_badge("no answer", Tone::Warn));
+    } else if probing {
+        badges = badges.child(tone_badge("checking your network…", Tone::Muted));
     }
 
     h_flex()
@@ -582,7 +644,10 @@ fn provider_row(
         .border_1()
         .border_color(colors::border())
         .cursor_pointer()
-        .hover(|s| s.bg(colors::hover()))
+        .hover(|s| {
+            s.bg(colors::hover())
+                .border_color(colors::primary().opacity(0.5))
+        })
         .child(
             v_flex().gap(px(2.)).min_w(px(0.)).child(badges).child(
                 div()
@@ -643,16 +708,21 @@ fn key_body(
                 .items_start()
                 .gap(px(8.))
                 .child(
-                    div()
+                    v_flex()
                         .size(px(16.))
-                        .items_center()
                         .justify_center()
                         .rounded(px(8.))
                         .border_1()
                         .border_color(colors::border())
-                        .text_size(px(10.))
-                        .text_color(colors::text_secondary())
-                        .child(SharedString::from((ix + 1).to_string())),
+                        .child(
+                            div()
+                                .w_full()
+                                .text_align(gpui::TextAlign::Center)
+                                .line_height(px(12.))
+                                .text_size(px(10.))
+                                .text_color(colors::text_secondary())
+                                .child(SharedString::from((ix + 1).to_string())),
+                        ),
                 )
                 .child(
                     div()
@@ -813,12 +883,41 @@ fn connect_body(
     let mut body = v_flex().gap(px(10.));
 
     if provider.keyed() {
-        body = body.child(input_row(
-            "API key",
-            &state.read(cx).qt_api_key_input.clone().unwrap(),
-            true,
-            cx,
-        ));
+        let input = state.read(cx).qt_api_key_input.clone().unwrap();
+        let toggle_state = state.clone();
+        let show = setup.show_key;
+        body = body.child(
+            v_flex()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(colors::text_secondary())
+                        .child(SharedString::from("API key")),
+                )
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(div().flex_1().min_w(px(0.)).child(field_input(&input)))
+                        .child(ghost_button_win(
+                            "qt-setup-key-show",
+                            if show { "hide" } else { "show" },
+                            move |window, cx| {
+                                toggle_state.update(cx, |s, cx| {
+                                    let show = !s.qt_setup.show_key;
+                                    s.qt_setup.show_key = show;
+                                    if let Some(input) = s.qt_api_key_input.clone() {
+                                        input.update(cx, |input, cx| {
+                                            input.set_masked(!show, window, cx);
+                                        });
+                                    }
+                                    cx.notify();
+                                });
+                            },
+                        )),
+                ),
+        );
         body = body.child(
             div()
                 .text_size(px(11.))
@@ -867,16 +966,40 @@ fn connect_body(
     );
 
     body = body.child(test_status(state.read(cx)));
-    body.child(
+
+    // The mockup's disclosure: the answer to "what just happened?" without
+    // pushing another paragraph into the main flow.
+    let details_state = state.clone();
+    body = body.child(
         div()
+            .id("qt-setup-test-details")
+            .cursor_pointer()
             .text_size(px(11.))
             .text_color(colors::text_secondary())
-            .child(SharedString::from(
-                "Test sends one short sentence, checks the key, and saves the \
-                 settings only when it works.",
-            )),
-    )
-    .into_any_element()
+            .hover(|s| s.text_color(colors::text()))
+            .child(SharedString::from("What did Test just check?"))
+            .on_click(move |_, _, cx| {
+                details_state.update(cx, |s, cx| {
+                    s.qt_setup.show_details = !s.qt_setup.show_details;
+                    cx.notify();
+                });
+            }),
+    );
+    if setup.show_details {
+        body = body.child(
+            div()
+                .text_size(px(11.))
+                .text_color(colors::text_secondary())
+                .child(SharedString::from(format!(
+                    "Reachability of {}, key acceptance, one real translation of \
+                     “The quick brown fox…”, and the free requests left on the key \
+                     today. It saves the settings only when all of them pass.",
+                    provider.base_url
+                ))),
+        );
+    }
+
+    body.into_any_element()
 }
 
 /// The line under Test: idle, running, success, or the classified failure.
@@ -913,43 +1036,77 @@ fn connected_body(
     let settings = state.read(cx).quick_translate.clone();
     let mut body = v_flex().gap(px(10.));
 
-    body = body.child(
-        v_flex()
-            .gap(px(3.))
-            .p(px(10.))
-            .rounded(px(8.))
-            .border_1()
-            .border_color(colors::success())
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(colors::success())
-                            .child(SharedString::from(format!("✓ {} connected", provider.name))),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(colors::text_secondary())
-                            .child(SharedString::from(settings.model.clone())),
-                    ),
+    let is_free = mdict_rs::settings::free::is_free(&settings.model);
+    let quota = state
+        .read(cx)
+        .qt_key_info
+        .as_ref()
+        .and_then(|info| info.free_model_daily_requests)
+        .map(|daily| {
+            format!(
+                "Free tier: {} of {} requests left today, shared by translation and voice.",
+                daily.remaining, daily.limit
             )
+        });
+
+    let mut banner = v_flex()
+        .gap(px(6.))
+        .p(px(10.))
+        .rounded(px(8.))
+        .border_1()
+        .border_color(colors::success().opacity(0.4))
+        .bg(colors::success().opacity(0.05))
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .flex_wrap()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(colors::success())
+                        .child(SharedString::from(format!("✓ {} connected", provider.name))),
+                )
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .flex_wrap()
+                        .children(is_free.then(|| tone_badge("Free model", Tone::Ok)))
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(colors::text_secondary())
+                                .child(SharedString::from(settings.model.clone())),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(11.))
+                .text_color(colors::text_secondary())
+                .child(SharedString::from(format!(
+                    "Translate into {}. Change the target language in the \
+                     popup's Options panel.",
+                    settings.target_lang
+                ))),
+        );
+    if let Some(quota) = quota {
+        banner = banner
+            .child(div().h(px(1.)).bg(colors::success().opacity(0.25)))
             .child(
                 div()
-                    .text_size(px(11.))
+                    .text_size(px(10.))
                     .text_color(colors::text_secondary())
-                    .child(SharedString::from(format!(
-                        "Translate into {}. Change the target language in the \
-                         popup's Options panel.",
-                        settings.target_lang
-                    ))),
-            ),
-    );
+                    .child(SharedString::from(quota)),
+            );
+    }
+    body = body.child(banner);
 
-    body = body.child(model_picker_row(&settings, state, window, cx));
+    body = body.child(model_field(state, &settings, provider, cx));
     body = body.child(voice_section(state, &settings, provider, window, cx));
 
     // Advanced: the endpoint the preset filled in. The model and voice are
@@ -1020,6 +1177,199 @@ fn connected_body(
             ),
     )
     .into_any_element()
+}
+
+/// An input styled like the mockup's field: full width, page background.
+fn field_input(input: &Entity<InputState>) -> impl IntoElement {
+    Input::new(input)
+        .appearance(true)
+        .small()
+        .w_full()
+        .text_size(px(13.))
+        .bg(colors::bg())
+        .min_h(px(crate::components::option_picker::CONTROL_H))
+        .text_color(colors::text())
+        .border_color(colors::border())
+        .rounded(px(6.))
+}
+
+/// The connected view's translation-model block.
+///
+/// Providers with a curated list get the mockup's radio rows; the rest get a
+/// plain text field, exactly as the mockup falls back to an input.
+fn model_field(
+    state: &Entity<DictState>,
+    settings: &mdict_rs::settings::QuickTranslateSettings,
+    provider: &'static ProviderPreset,
+    cx: &mut gpui::App,
+) -> gpui::AnyElement {
+    use mdict_rs::settings::free;
+
+    let free_state = state.clone();
+    let filter = free_filter_segments("qt-setup-free-text", settings.free_only, move |want, cx| {
+        free_state.update(cx, |s, cx| {
+            if s.quick_translate.free_only == want {
+                return;
+            }
+            s.quick_translate.free_only = want;
+            // Do not leave the selection on a row the filter just hid.
+            if want
+                && !free::is_free(&s.quick_translate.model)
+                && let Some(model) = provider.models.iter().find(|m| m.free)
+            {
+                s.quick_translate.model = model.id.to_string();
+                s.reload_translator(cx);
+            }
+            s.qt_free_note = None;
+            s.save_settings(cx);
+            cx.notify();
+        });
+    });
+
+    let mut section = v_flex()
+        .gap(px(6.))
+        .p(px(10.))
+        .rounded(px(8.))
+        .border_1()
+        .border_color(colors::border())
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .flex_wrap()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(colors::text())
+                        .child(SharedString::from("Translation model")),
+                )
+                .child(filter),
+        );
+
+    if provider.models.is_empty() {
+        let input = state.read(cx).qt_model_input.clone().unwrap();
+        section = section.child(div().child(field_input(&input)));
+    } else {
+        for model in provider
+            .models
+            .iter()
+            .filter(|m| !settings.free_only || m.free)
+        {
+            section = section.child(model_radio_row(
+                state,
+                model,
+                settings.model == model.id,
+                settings.free_only,
+            ));
+        }
+        section = section.child(
+            div()
+                .text_size(px(10.))
+                .text_color(colors::text_secondary())
+                .child(SharedString::from(
+                    "The list is refreshed from the provider when you test.",
+                )),
+        );
+    }
+
+    section.into_any_element()
+}
+
+/// One radio row from the mockup: circle, label, id, and a free/paid tag.
+fn model_radio_row(
+    state: &Entity<DictState>,
+    model: &providers::ModelOption,
+    selected: bool,
+    free_only: bool,
+) -> gpui::AnyElement {
+    let state = state.clone();
+    let id = model.id;
+
+    let mut row = h_flex()
+        .id(SharedString::from(format!("qt-model-{}", model.id)))
+        .w_full()
+        .items_start()
+        .gap(px(8.))
+        .px(px(8.))
+        .py(px(6.))
+        .rounded(px(6.))
+        .border_1()
+        .cursor_pointer();
+    row = if selected {
+        row.border_color(colors::primary())
+            .bg(colors::primary().opacity(0.2))
+    } else {
+        row.border_color(colors::border())
+            .bg(colors::surface().opacity(0.4))
+            .hover(|s| s.bg(colors::hover()))
+    };
+
+    row.child(radio_circle(selected))
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w(px(0.))
+                .gap(px(2.))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(colors::text())
+                                .child(SharedString::from(model.label)),
+                        )
+                        .children((!free_only).then(|| {
+                            if model.free {
+                                tone_badge("Free", Tone::Ok)
+                            } else {
+                                tone_badge("Needs credit", Tone::Muted)
+                            }
+                        })),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(colors::text_secondary())
+                        .child(SharedString::from(model.id)),
+                ),
+        )
+        .on_click(move |_, _, cx| {
+            state.update(cx, |s, cx| {
+                s.quick_translate.model = id.to_string();
+                s.qt_free_note = None;
+                s.qt_translation_test = QtKeyTest::Idle;
+                s.save_settings(cx);
+                s.reload_translator(cx);
+                cx.notify();
+            });
+        })
+        .into_any_element()
+}
+
+fn radio_circle(selected: bool) -> gpui::AnyElement {
+    let mut circle = v_flex()
+        .size(px(12.))
+        .mt(px(1.))
+        .items_center()
+        .justify_center()
+        .rounded(px(6.))
+        .border_1();
+    circle = if selected {
+        circle.border_color(colors::primary())
+    } else {
+        circle.border_color(colors::text_secondary().opacity(0.7))
+    };
+    if selected {
+        circle = circle.child(div().size(px(6.)).rounded(px(3.)).bg(colors::primary()));
+    }
+    circle.into_any_element()
 }
 
 /// The voice half of the card: one AI voice, two languages.
@@ -1134,50 +1484,43 @@ fn voice_section(
         let mut row = h_flex()
             .w_full()
             .items_center()
-            .justify_between()
             .gap(px(8.))
-            .pt(px(4.))
+            .pt(px(2.))
+            .child(if speaks {
+                tone_badge(&format!("{label} ✓"), Tone::Ok)
+            } else {
+                tone_badge(&format!("{label} → system"), Tone::Muted)
+            })
             .child(
-                v_flex()
-                    .gap(px(1.))
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(if speaks {
-                                colors::success()
-                            } else {
-                                colors::text_secondary()
-                            })
-                            .child(SharedString::from(format!(
-                                "{label} {}",
-                                if speaks { "✓" } else { "→ system" }
-                            ))),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(10.))
-                            .text_color(colors::text_secondary())
-                            .child(SharedString::from(if speaks {
-                                format!("{} · {}", tts.model, tts.voice)
-                            } else {
-                                String::from("No AI voice for this language.")
-                            })),
-                    ),
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .text_size(px(11.))
+                    .text_color(colors::text_secondary())
+                    .child(SharedString::from(if speaks {
+                        format!("{} · {}", tts.model, tts.voice)
+                    } else {
+                        String::from("Your computer speaks this side.")
+                    })),
             );
         if speaks {
-            let sample = sample.to_string();
-            row = row.child(ghost_button(
+            row = row.child(play_sample_button(
                 match lang {
                     "en" => "qt-voice-sample-en",
                     _ => "qt-voice-sample-fa",
                 },
-                "Play sample",
-                move |_cx| {
-                    crate::tts::speak(&sample, Some(lang), Some(&tts));
-                },
+                lang,
+                sample.to_string(),
+                tts,
             ));
         }
         section = section.child(row);
+        section = section.child(
+            div()
+                .text_size(px(11.))
+                .text_color(colors::text_secondary())
+                .child(SharedString::from(sample)),
+        );
     }
 
     section.into_any_element()
@@ -1232,6 +1575,37 @@ pub fn run_setup_again(state: Entity<DictState>) -> gpui::AnyElement {
 // Small widgets
 // ---------------------------------------------------------------------------
 
+/// The mockup's round sample button: a 24px circle with ▶.
+fn play_sample_button(
+    id: &'static str,
+    lang: &'static str,
+    sample: String,
+    tts: mdict_rs::settings::TtsSettings,
+) -> gpui::AnyElement {
+    v_flex()
+        .id(id)
+        .size(px(24.))
+        .justify_center()
+        .rounded(px(12.))
+        .border_1()
+        .border_color(colors::border())
+        .cursor_pointer()
+        .hover(|s| s.bg(colors::hover()))
+        .child(
+            div()
+                .w_full()
+                .text_align(gpui::TextAlign::Center)
+                .line_height(px(12.))
+                .text_size(px(10.))
+                .text_color(colors::primary())
+                .child(SharedString::from("▶")),
+        )
+        .on_click(move |_, _, _cx| {
+            crate::tts::speak(&sample, Some(lang), Some(&tts));
+        })
+        .into_any_element()
+}
+
 fn primary_button(
     id: &'static str,
     label: impl Into<SharedString>,
@@ -1253,6 +1627,27 @@ fn primary_button(
         .into_any_element()
 }
 
+fn ghost_button_win(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    on_click: impl Fn(&mut Window, &mut gpui::App) + 'static,
+) -> gpui::AnyElement {
+    div()
+        .id(id)
+        .cursor_pointer()
+        .px(px(10.))
+        .py(px(5.))
+        .rounded(px(6.))
+        .text_size(px(11.))
+        .text_color(colors::text())
+        .border_1()
+        .border_color(colors::border())
+        .hover(|s| s.bg(colors::hover()))
+        .child(label.into())
+        .on_click(move |_, window, cx| on_click(window, cx))
+        .into_any_element()
+}
+
 fn ghost_button(
     id: &'static str,
     label: impl Into<SharedString>,
@@ -1271,19 +1666,6 @@ fn ghost_button(
         .hover(|s| s.bg(colors::hover()))
         .child(label.into())
         .on_click(move |_, _, cx| on_click(cx))
-        .into_any_element()
-}
-
-fn badge(text: &str, color: gpui::Hsla) -> gpui::AnyElement {
-    div()
-        .px(px(5.))
-        .py(px(1.))
-        .rounded(px(4.))
-        .border_1()
-        .border_color(color)
-        .text_size(px(10.))
-        .text_color(color)
-        .child(SharedString::from(text))
         .into_any_element()
 }
 

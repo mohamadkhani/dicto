@@ -16,6 +16,17 @@
 
 use super::{QuickTranslateSettings, free};
 
+/// One row of a provider's curated model list, as the setup card shows it.
+///
+/// This is a starting shortlist, not the catalog: the connected view also
+/// offers the live `/models` list through the picker in the full form.
+#[derive(Debug, Clone, Copy)]
+pub struct ModelOption {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub free: bool,
+}
+
 /// One provider the setup card can configure.
 #[derive(Debug, Clone, Copy)]
 pub struct ProviderPreset {
@@ -39,6 +50,10 @@ pub struct ProviderPreset {
     pub signup_note: &'static str,
     /// Translation model to select after choosing this provider.
     pub text_model: &'static str,
+    /// Curated models for the connected view. Empty means the card offers a
+    /// plain text field instead (the design does the same for providers with
+    /// no fixed catalog).
+    pub models: &'static [ModelOption],
     /// Voice model; empty when the provider cannot speak.
     pub tts_model: &'static str,
     /// Default voice name; empty means "the model's own default".
@@ -90,6 +105,33 @@ pub const PRESETS: &[ProviderPreset] = &[
         ],
         signup_note: "Free models need no card. Free models allow 50 requests a day.",
         text_model: free::FREE_TEXT_MODELS[0],
+        models: &[
+            ModelOption {
+                id: "google/gemma-4-26b-a4b-it:free",
+                label: "Gemma 4 26B",
+                free: true,
+            },
+            ModelOption {
+                id: "google/gemma-4-31b-it:free",
+                label: "Gemma 4 31B",
+                free: true,
+            },
+            ModelOption {
+                id: "dots-studio/dots-3-note-preview:free",
+                label: "Dots 3 Note",
+                free: true,
+            },
+            ModelOption {
+                id: "baidu/ernie-5.5-flash-preview:free",
+                label: "ERNIE 5.5 Flash",
+                free: true,
+            },
+            ModelOption {
+                id: "google/gemini-3.8-flash-lite",
+                label: "Gemini 3.8 Flash-Lite",
+                free: false,
+            },
+        ],
         tts_model: free::FREE_TTS_MODELS[0],
         voice: "",
         local: false,
@@ -100,6 +142,7 @@ pub const PRESETS: &[ProviderPreset] = &[
         tagline: "No VPN, rial payment, Persian voice.",
         base_url: "https://api.avalai.ir/v1",
         key_url: Some("https://chat.avalai.ir/platform/api-keys"),
+        models: &[],
         key_label: "Open AvalAI API keys",
         key_hint: "API Keys → Create key",
         steps: &[
@@ -119,6 +162,7 @@ pub const PRESETS: &[ProviderPreset] = &[
         tagline: "A free daily quota with the GitHub account you have.",
         base_url: "https://models.github.ai/inference",
         key_url: Some("https://github.com/settings/tokens"),
+        models: &[],
         key_label: "Open GitHub token settings",
         key_hint: "Fine-grained token with Models: read",
         steps: &[
@@ -139,6 +183,7 @@ pub const PRESETS: &[ProviderPreset] = &[
         tagline: "Ollama or LM Studio. No account, nothing leaves the machine.",
         base_url: "http://localhost:11434/v1",
         key_url: None,
+        models: &[],
         key_label: "",
         key_hint: "No key needed",
         steps: &[
