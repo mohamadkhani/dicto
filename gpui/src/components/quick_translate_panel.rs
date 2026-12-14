@@ -869,6 +869,12 @@ fn ensure_qt_inputs(
     let api_key_cb = {
         let s = state.clone();
         move |v: String, cx: &mut gpui::App| {
+            // A Change event also arrives when the field loses focus. Acting
+            // on an unchanged value would wipe the result the user is
+            // reading (and the "Testing…" state) for no reason.
+            if s.read(cx).quick_translate.api_key == v {
+                return;
+            }
             s.update(cx, |st, cx| {
                 let old_key = st.quick_translate.api_key.clone();
                 st.quick_translate.api_key = v;
@@ -891,6 +897,9 @@ fn ensure_qt_inputs(
     let base_url_cb = {
         let s = state.clone();
         move |v: String, cx: &mut gpui::App| {
+            if s.read(cx).quick_translate.api_base_url == v {
+                return;
+            }
             s.update(cx, |st, cx| {
                 let old_base = st.quick_translate.api_base_url.clone();
                 st.quick_translate.api_base_url = v;
@@ -938,6 +947,9 @@ fn ensure_qt_inputs(
     let tts_api_key_cb = {
         let s = state.clone();
         move |v: String, cx: &mut gpui::App| {
+            if s.read(cx).quick_translate.tts.api_key == v {
+                return;
+            }
             s.update(cx, |st, cx| {
                 st.quick_translate.tts.api_key = v;
                 st.qt_free_note_tts = None;
@@ -950,6 +962,9 @@ fn ensure_qt_inputs(
     let tts_base_url_cb = {
         let s = state.clone();
         move |v: String, cx: &mut gpui::App| {
+            if s.read(cx).quick_translate.tts.api_base_url == v {
+                return;
+            }
             s.update(cx, |st, cx| {
                 st.quick_translate.tts.api_base_url = v;
                 st.qt_free_note_tts = None;
@@ -966,6 +981,9 @@ fn ensure_qt_inputs(
             let mut s = InputState::new(window, cx);
             s.set_placeholder("sk-...", window, cx);
             s.set_value(settings.api_key.clone(), window, cx);
+            // A key is a secret: start masked, with the eye (full form) or the
+            // show/hide button (setup card) to reveal it.
+            s.set_masked(true, window, cx);
             s
         });
         let base_url = cx.new(|cx| {
