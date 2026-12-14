@@ -131,6 +131,27 @@ fn is_chat_model(id: &str) -> bool {
     !NON_CHAT_FRAGMENTS.iter().any(|frag| lower.contains(frag))
 }
 
+/// Whether `base_url` points at a server on this machine.
+///
+/// Local servers (Ollama, LM Studio, llama.cpp) accept an empty API key.
+/// Every hosted provider requires one. `mdict-rs` keeps its own copy of this
+/// rule for the settings UI; the two crates do not depend on each other.
+pub fn is_local_endpoint(base_url: &str) -> bool {
+    let lower = base_url.trim().trim_end_matches('/').to_ascii_lowercase();
+    let host = lower
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .split('/')
+        .next()
+        .unwrap_or("");
+    let host = host.split(':').next().unwrap_or(host);
+    host == "localhost"
+        || host == "127.0.0.1"
+        || host == "0.0.0.0"
+        || host == "[::1]"
+        || host.ends_with(".local")
+}
+
 /// Fetch the model list from an OpenAI-compatible `GET {base_url}/models`
 /// endpoint, filtered to chat-capable models. Blocking (same pattern as
 /// translation); callers run it on a background executor. Returns sorted,

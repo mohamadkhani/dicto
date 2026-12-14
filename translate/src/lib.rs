@@ -80,7 +80,10 @@ pub fn translator_from_settings(
         return Box::new(NullTranslator);
     }
 
-    if api_key.is_empty() {
+    // A local server needs no key; a hosted provider does. Sending an empty
+    // bearer token to Ollama is harmless, but refusing to build the client at
+    // all made "On this computer" unusable without a fake key.
+    if api_key.is_empty() && !openai::is_local_endpoint(api_base_url) {
         tracing::debug!("translate: no API key, using NullTranslator");
         return Box::new(NullTranslator);
     }
@@ -94,4 +97,25 @@ pub fn translator_from_settings(
         })
         .build();
     Box::new(client)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_local_server_needs_no_key() {
+        let local = translator_from_settings(true, "", "http://localhost:11434/v1", "qwen3:4b");
+        assert!(local.is_configured());
+
+        let hosted = translator_from_settings(true, "", "https://api.openai.com/v1", "gpt-4o-mini");
+        assert!(!hosted.is_configured());
+    }
+
+    #[test]
+    fn the_feature_switch_still_wins() {
+        let off =
+            translator_from_settings(false, "sk-1", "https://api.openai.com/v1", "gpt-4o-mini");
+        assert!(!off.is_configured());
+    }
 }
