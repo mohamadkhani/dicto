@@ -200,7 +200,11 @@ pub fn quick_translate_tab_content(
         ));
 
     // Warning if API key is missing
-    let warning = if settings.enabled && settings.api_key.is_empty() {
+    // A local server needs no key, so its absence is not a problem there.
+    let warning = if settings.enabled
+        && settings.api_key.is_empty()
+        && !mdict_rs::settings::providers::is_local_url(&settings.api_base_url)
+    {
         Some(
             div()
                 .mt(px(8.))
@@ -222,81 +226,76 @@ pub fn quick_translate_tab_content(
         None
     };
 
-    let mut body = v_flex()
-        .gap(px(4.))
-        .w_full()
-        .h_full()
-        // Same right padding as the General tab: the scrollbar thumb lives in
-        // the wrapper's right 16px and would sit on the toggles.
-        .p(px(4.))
-        .pr(px(16.))
-        .pb(px(16.))
-        .id("qt-settings-scroll")
-        .overflow_y_scrollbar();
-    body = body.child(header);
-    body = body.child(divider());
+    // The rows keep their natural height; the scroll wrapper below provides
+    // the viewport. A flex column with a fixed height would shrink its
+    // children instead of overflowing, and the last rows never became
+    // reachable.
+    // The bottom padding belongs to the scroll CONTENT: padding on the
+    // scroll container itself is not part of the scrollable range, which cut
+    // the last row by 16px.
+    let mut rows = v_flex().gap(px(4.)).w_full().flex_shrink_0().pb(px(16.));
+    rows = rows.child(header);
+    rows = rows.child(divider());
 
-    // Nothing is configured yet: the guided card is the whole tab. It owns
-    // the key, the endpoint, the model, and the voice until it is done, so
-    // the raw form cannot be the first thing a new user meets.
-    if !state.read(cx).qt_setup_done {
-        body = body.child(crate::components::qt_setup::setup_card(
-            state.clone(),
-            window,
-            cx,
-        ));
-        return div()
-            .flex_1()
-            .min_h(px(0.))
-            .w_full()
-            .child(body)
-            .into_any_element();
-    }
-
-    body = body.child(section_title("Translation"));
-    body = body.child(base_url_row);
-    body = body.child(api_key_row);
-    body = body.child(model_row);
+    rows = rows.child(section_title("Translation"));
+    rows = rows.child(base_url_row);
+    rows = rows.child(api_key_row);
+    rows = rows.child(model_row);
     if let Some(note) = quota_note {
-        body = body.child(note);
+        rows = rows.child(note);
     }
-    body = body.child(models_load_row);
-    body = body.child(target_lang_row);
-    body = body.child(translation_test_row);
+    rows = rows.child(models_load_row);
+    rows = rows.child(target_lang_row);
+    rows = rows.child(translation_test_row);
     if let Some(n) = warning {
-        body = body.child(n);
+        rows = rows.child(n);
     }
     // Text-to-Speech section
-    body = body.child(divider());
-    body = body.child(section_title("Text-to-Speech"));
-    body = body.child(tts_enable_row);
+    rows = rows.child(divider());
+    rows = rows.child(section_title("Text-to-Speech"));
+    rows = rows.child(tts_enable_row);
     if settings.tts.enabled {
-        body = body.child(tts_base_url_row);
-        body = body.child(tts_api_key_row);
-        body = body.child(tts_model_row);
-        body = body.child(tts_models_load_row);
+        rows = rows.child(tts_base_url_row);
+        rows = rows.child(tts_api_key_row);
+        rows = rows.child(tts_model_row);
+        rows = rows.child(tts_models_load_row);
         if let Some(row) = tts_voice_row {
-            body = body.child(row);
+            rows = rows.child(row);
         }
-        body = body.child(tts_test_row);
+        rows = rows.child(tts_test_row);
     }
-    body = body.child(tts_note);
-    body = body.child(crate::components::qt_setup::run_setup_again(state.clone()));
+    rows = rows.child(tts_note);
 
-    // Outer div participates in the parent's flex layout (flex_1 = remaining
-    // height). The overflow wrapper from overflow_y_scroll loses flex_grow, so
-    // we separate the two concerns: outer = flex sizing, inner = h_full scroll.
+    scroll_wrapper(rows)
+}
+
+/// Outer div does the flex sizing (`flex_1`), the inner one the scrolling
+/// (`h_full` + `overflow_y_scrollbar` re-wraps its element in a `size_full`
+/// div, so it needs a definite height from the outer layer).
+fn scroll_wrapper(rows: impl IntoElement) -> gpui::AnyElement {
     div()
         .flex_1()
         .min_h(px(0.))
         .w_full()
-        .child(body)
+        .child(
+            div()
+                .h_full()
+                .w_full()
+                // Same right padding as the General tab: the scrollbar thumb
+                // lives in the wrapper's right 16px and would sit on the
+                // toggles.
+                .p(px(4.))
+                .pr(px(16.))
+                .id("qt-settings-scroll")
+                .overflow_y_scrollbar()
+                .child(rows),
+        )
         .into_any_element()
 }
 
 // --- Helper widgets ---
 
-fn section_title(text: &str) -> gpui::AnyElement {
+pub(crate) fn section_title(text: &str) -> gpui::AnyElement {
     div()
         .mt(px(14.))
         .mb(px(4.))
@@ -856,7 +855,7 @@ pub(crate) fn toggle_switch(
 /// On subsequent renders we only re-seed a field's value when it has drifted
 /// from settings due to an *external* change (e.g. provider switch, settings
 /// reload) AND the field isn't focused — so we never clobber in-progress typing.
-fn ensure_qt_inputs(
+pub(crate) fn ensure_qt_inputs(
     state: &Entity<DictState>,
     settings: &mdict_rs::settings::QuickTranslateSettings,
     window: &mut Window,
@@ -1756,7 +1755,7 @@ mod tests {
         assert_eq!(
             free_model_after_probe("https://openrouter.ai/api/v1", "gpt-4o-mini", &[], false)
                 .as_deref(),
-            Some("google/gemma-4-26b-a4b-it:free")
+            Some(mdict_rs::settings::free::FREE_TEXT_MODELS[0])
         );
     }
 

@@ -145,6 +145,16 @@ pub struct QuickTranslateSettings {
     pub tts: TtsSettings,
 }
 
+impl QuickTranslateSettings {
+    /// Whether the AI provider is fully configured: a base URL and, unless
+    /// the endpoint is local, a key. Shared by the state and the setup
+    /// wizard so "is this step still needed?" has one answer.
+    pub fn is_ready(&self) -> bool {
+        !self.api_base_url.trim().is_empty()
+            && (!self.api_key.is_empty() || providers::is_local_url(&self.api_base_url))
+    }
+}
+
 impl Default for QuickTranslateSettings {
     fn default() -> Self {
         Self {

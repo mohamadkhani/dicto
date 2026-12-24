@@ -5,8 +5,8 @@
 //! start on, and whether it can also speak — so choosing a row fills the
 //! settings in one click and leaves only "paste your key" to the user.
 //!
-//! The list is deliberately small and global: OpenRouter, AvalAI, GitHub
-//! Models, and a local server. It is not a country list. Which rows appear
+//! The list is deliberately small and global: OpenRouter, GitHub Models,
+//! and a local server. It is not a country list. Which rows appear
 //! first is decided at runtime by [`crate::settings::free`]-style reachability
 //! probing in the UI, not by asking the user where they live.
 //!
@@ -64,8 +64,11 @@ pub struct ProviderPreset {
 }
 
 impl ProviderPreset {
+    /// Whether this service needs an API key. A custom endpoint does; a
+    /// server on this machine does not. The key *page* is a separate matter
+    /// ([`ProviderPreset::key_url`]) and a custom service has none.
     pub fn keyed(&self) -> bool {
-        self.key_url.is_some()
+        !self.local
     }
 
     /// Whether this provider can read text aloud through the AI voice.
@@ -73,7 +76,7 @@ impl ProviderPreset {
         !self.tts_model.is_empty()
     }
 
-    /// Host shown in the card when space is tight (`api.avalai.ir`).
+    /// Host shown in the card when space is tight (`api.openrouter.ai`).
     pub fn host(&self) -> &'static str {
         self.base_url
             .trim_start_matches("https://")
@@ -83,6 +86,32 @@ impl ProviderPreset {
             .unwrap_or(self.base_url)
     }
 }
+
+/// The "bring your own endpoint" choice.
+///
+/// It is not part of [`PRESETS`]: it has no fixed endpoint, no key page and
+/// no curated models. The wizard shows a Base URL field for it and then
+/// follows the same key and connect steps as a hosted provider.
+pub const CUSTOM: ProviderPreset = ProviderPreset {
+    id: "custom",
+    name: "Your own service",
+    tagline: "Any OpenAI-compatible endpoint.",
+    base_url: "",
+    key_url: None,
+    models: &[],
+    key_label: "",
+    key_hint: "",
+    steps: &[
+        "Open your provider's dashboard.",
+        "Create an API key.",
+        "Paste it below.",
+    ],
+    signup_note: "",
+    text_model: "gpt-4o-mini",
+    tts_model: "",
+    voice: "",
+    local: false,
+};
 
 /// The presets the setup card offers, in fallback order.
 ///
@@ -107,52 +136,32 @@ pub const PRESETS: &[ProviderPreset] = &[
         text_model: free::FREE_TEXT_MODELS[0],
         models: &[
             ModelOption {
+                id: "nvidia/nemotron-3.5-lightning:free",
+                label: "Nemotron 3.5 Lightning",
+                free: true,
+            },
+            ModelOption {
+                id: "nvidia/nemotron-3.5-super-vl:free",
+                label: "Nemotron 3.5 Super",
+                free: true,
+            },
+            ModelOption {
+                id: "liquid/lfm-3-1.7b:free",
+                label: "Liquid LFM 3",
+                free: true,
+            },
+            ModelOption {
                 id: "google/gemma-4-26b-a4b-it:free",
                 label: "Gemma 4 26B",
                 free: true,
             },
             ModelOption {
-                id: "google/gemma-4-31b-it:free",
-                label: "Gemma 4 31B",
-                free: true,
-            },
-            ModelOption {
-                id: "dots-studio/dots-3-note-preview:free",
-                label: "Dots 3 Note",
-                free: true,
-            },
-            ModelOption {
-                id: "baidu/ernie-5.5-flash-preview:free",
-                label: "ERNIE 5.5 Flash",
-                free: true,
-            },
-            ModelOption {
-                id: "google/gemini-3.8-flash-lite",
-                label: "Gemini 3.8 Flash-Lite",
+                id: "google/gemini-3.8-flash",
+                label: "Gemini 3.8 Flash",
                 free: false,
             },
         ],
         tts_model: free::FREE_TTS_MODELS[0],
-        voice: "",
-        local: false,
-    },
-    ProviderPreset {
-        id: "avalai",
-        name: "AvalAI",
-        tagline: "No VPN, rial payment, Persian voice.",
-        base_url: "https://api.avalai.ir/v1",
-        key_url: Some("https://chat.avalai.ir/platform/api-keys"),
-        models: &[],
-        key_label: "Open AvalAI API keys",
-        key_hint: "API Keys → Create key",
-        steps: &[
-            "Create an account. Verifying a phone number adds credit.",
-            "Open API Keys and choose Create key.",
-            "Copy it now — the full key is shown only once.",
-        ],
-        signup_note: "Email signup works; verifying a phone number adds credit.",
-        text_model: "gemini-2.5-flash-lite",
-        tts_model: "gemini-3.8-flash-lite-tts",
         voice: "",
         local: false,
     },
@@ -343,7 +352,7 @@ mod tests {
         }
         for url in [
             "https://api.openrouter.ai/api/v1",
-            "https://api.avalai.ir/v1",
+            "https://models.github.ai/inference",
             "",
         ] {
             assert!(!is_local_url(url), "{url}");
@@ -373,7 +382,7 @@ mod tests {
     #[test]
     fn applying_a_preset_wires_text_and_voice_to_one_endpoint() {
         let mut qt = settings_with_key();
-        let p = detect("https://api.avalai.ir/v1").expect("avalai preset");
+        let p = detect(free::OPENROUTER_BASE_URL).expect("openrouter preset");
         apply(p, &mut qt);
 
         assert_eq!(qt.api_base_url, p.base_url);
@@ -387,7 +396,7 @@ mod tests {
     #[test]
     fn switching_provider_drops_a_key_issued_elsewhere() {
         let mut qt = settings_with_key();
-        let p = detect("https://api.avalai.ir/v1").unwrap();
+        let p = detect(free::OPENROUTER_BASE_URL).unwrap();
         apply(p, &mut qt);
         assert!(qt.api_key.is_empty());
         assert!(qt.tts.api_key.is_empty());

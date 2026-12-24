@@ -104,7 +104,6 @@ pub struct DictState {
     pub catalog: CatalogState,
     pub download_status: DictDownloadStatus,
     pub download_active_id: Option<String>,
-    pub import_modal_tab: usize,
 
     /// Quick Translate settings snapshot (loaded from disk, editable in UI).
     pub quick_translate: QuickTranslateSettings,
@@ -271,11 +270,7 @@ pub struct DictState {
     /// provider was picked, and the last reachability probe. Kept on the
     /// state so a re-render (or a settings round-trip) never loses the
     /// user's place mid-setup.
-    pub qt_setup: crate::components::qt_setup::SetupState,
-    /// False while the guided card should replace the raw provider form.
-    /// Starts false when nothing is configured; "Done" turns it on, and
-    /// "Run setup again" in the full form turns it back off.
-    pub qt_setup_done: bool,
+    pub qt_setup: crate::components::setup::SetupState,
 }
 
 /// Outcome of a settings-tab key test. `Ok`/`Err` carry a short,
@@ -315,13 +310,7 @@ impl DictState {
         // off: on the provider list with nothing configured, on the key step
         // for a known provider without a key, and out of the way once a key
         // (or a local server) is in place.
-        let qt_setup = crate::components::qt_setup::SetupState::detect(
-            &qt_settings.api_base_url,
-            &qt_settings.api_key,
-        );
-        let qt_setup_done = !qt_settings.api_base_url.trim().is_empty()
-            && (!qt_settings.api_key.is_empty()
-                || mdict_rs::settings::providers::is_local_url(&qt_settings.api_base_url));
+        let qt_setup = crate::components::setup::SetupState::default();
 
         let state = Self {
             word_list_scroll: gpui::ScrollHandle::new(),
@@ -341,7 +330,6 @@ impl DictState {
             catalog: CatalogState::Idle,
             download_status: DictDownloadStatus::Idle,
             download_active_id: None,
-            import_modal_tab: 0,
             quick_translate: qt_settings,
             word_lookup: wl_settings,
             hotkey_backend: backend,
@@ -389,7 +377,6 @@ impl DictState {
             qt_free_note: None,
             qt_free_note_tts: None,
             qt_setup,
-            qt_setup_done,
             playback_source: crate::playback::PlaybackController::default(),
             playback_translation: crate::playback::PlaybackController::default(),
         };
@@ -481,11 +468,7 @@ impl DictState {
     /// a base URL and (unless the server is local) an API key. The setup
     /// hint banner shows while this is false.
     pub fn translation_ready(&self) -> bool {
-        let qt = &self.quick_translate;
-        if qt.api_base_url.trim().is_empty() {
-            return false;
-        }
-        !qt.api_key.is_empty() || mdict_rs::settings::providers::is_local_url(&qt.api_base_url)
+        self.quick_translate.is_ready()
     }
 
     /// Reload the hotkey registrations after settings change.

@@ -171,8 +171,8 @@ impl AiTtsClient {
 /// (`{"name": …, "languageCode": …}`) rather than a bare voice name, and the
 /// `languageCode` has to match the text being spoken.
 ///
-/// See <https://docs.avalai.ir/en/api-reference/audio> ("Gemini 3.8 TTS") and
-/// <https://docs.avalai.ir/en/providers/google> ("Voices and Languages").
+/// The shape is the one Gemini's own TTS API documents for its prebuilt
+/// voices.
 fn is_gemini_tts(model: &str) -> bool {
     let lower = model.to_lowercase();
     lower.contains("gemini") && lower.contains("tts")

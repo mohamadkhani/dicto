@@ -50,6 +50,11 @@ pub fn general_tab_content(state: Entity<DictState>, cx: &mut gpui::App) -> gpui
         .child(divider());
 
     body = body
+        // The setup walk covers privacy, dictionaries, and the AI key, so
+        // its way in belongs here rather than in a feature tab.
+        .child(section_title("Setup"))
+        .child(setup_assistant_row(state.clone()))
+        .child(divider())
         .child(section_title("Startup"))
         .child(start_in_tray_section(&state, cx))
         .child(divider())
@@ -84,6 +89,45 @@ fn section_title(text: &str) -> gpui::AnyElement {
 }
 
 /// A label + value chip for the (read-only) hotkey displays.
+/// The settings entry into the first-run wizard.
+fn setup_assistant_row(state: Entity<DictState>) -> gpui::AnyElement {
+    h_flex()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap(px(12.))
+        .py(px(8.))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .text_size(px(12.))
+                .text_color(colors::text_secondary())
+                .child(SharedString::from(
+                    "Privacy, dictionaries, and the AI key in one walk. Finished \
+                     steps stay open, so any of them can be redone.",
+                )),
+        )
+        .child(
+            div()
+                .id("general-setup-assistant")
+                .px(px(12.))
+                .py(px(5.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(colors::border())
+                .cursor_pointer()
+                .text_size(px(13.))
+                .text_color(colors::text())
+                .hover(|s| s.bg(colors::hover()))
+                .child(SharedString::from("Open"))
+                .on_click(move |_, window, cx| {
+                    crate::components::setup::open_assistant(state.clone(), window, cx);
+                }),
+        )
+        .into_any_element()
+}
+
 fn hotkey_row(label: &str, hotkey: &str) -> gpui::AnyElement {
     h_flex()
         .items_center()

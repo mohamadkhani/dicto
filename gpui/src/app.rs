@@ -4,12 +4,7 @@ use gpui::{
     AppContext as _, Context, Entity, FontWeight, InteractiveElement, IntoElement, KeyDownEvent,
     ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
-use gpui_component::{
-    Root, TitleBar, WindowExt, h_flex,
-    input::InputState,
-    tab::{Tab, TabBar},
-    v_flex,
-};
+use gpui_component::{Root, TitleBar, WindowExt, h_flex, input::InputState, v_flex};
 
 use crate::colors;
 use crate::components::{
@@ -148,11 +143,9 @@ impl DictApp {
             input_state.focus(window, cx);
         });
 
-        // First-run telemetry consent: if the user hasn't decided yet (fresh
-        // install, or an upgrader whose pre-telemetry settings.toml defaulted
-        // the field to Undecided), surface a one-time consent dialog. The
-        // dialog records OptedIn / OptedOut; closing it (without choosing) is
-        // treated as OptedOut so it never nags.
+        // First-run work — privacy, dictionaries, the AI key — is one
+        // wizard. It replaces the separate consent prompt and the "get
+        // dictionaries" dialog; only unfinished steps are included.
         //
         // Deferred because `open_dialog` ultimately calls
         // `gpui_component::Root::update`, which requires the window's root
@@ -161,14 +154,10 @@ impl DictApp {
         // window root *after* this constructor returns. `window.defer` runs
         // the open at the end of the current effect cycle, by which point the
         // root is committed.
-        if matches!(
-            mdict_rs::settings::current().telemetry_consent,
-            mdict_rs::settings::TelemetryConsent::Undecided
-        ) {
-            window.defer(cx, |window, cx| {
-                crate::components::consent_dialog::open_consent_dialog(window, cx);
-            });
-        }
+        let first_run_state = state.clone();
+        window.defer(cx, move |window, cx| {
+            crate::components::setup::open_first_run(first_run_state.clone(), window, cx);
+        });
 
         // Start periodic polling for quick-translate hotkey events and
         // tray-menu triggers. The poll loop is owned by the shared
@@ -249,12 +238,12 @@ impl DictApp {
 
 impl Render for DictApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Open the init dialog on first render (after Root is initialized)
+        // The first-run wizard owns dictionary import now; clear the flag so
+        // the old dialog cannot pop up behind it.
         if self.state.read(cx).show_import_modal {
             cx.update_entity(&self.state, |s, _| {
                 s.show_import_modal = false;
             });
-            open_get_dictionaries_dialog(self.state.clone(), window, cx);
         }
 
         // Root keeps active dialogs in a list, but doesn't render them
@@ -913,16 +902,14 @@ fn ai_setup_banner(state: &Entity<DictState>, cx: &Context<DictApp>) -> gpui::An
                         .hover(|s| s.bg(colors::hover()))
                         .child("Set up")
                         .on_click(cx.listener(move |_this, _ev, window, cx| {
-                            cx.update_entity(&configure_state, |s, cx| {
-                                // Start from the provider list, not from a
-                                // half-filled step left by an earlier try.
-                                s.settings_active_tab =
-                                    crate::components::settings_window::TAB_QUICK_TRANSLATE;
-                                s.qt_setup_done = false;
-                                s.qt_setup = crate::components::qt_setup::SetupState::default();
-                                cx.notify();
-                            });
-                            open_settings_dialog(configure_state.clone(), window, cx);
+                            // Straight into the wizard, not into the settings
+                            // dialog: the first run needs one clean walk, not
+                            // a page of fields.
+                            crate::components::setup::open_pending(
+                                configure_state.clone(),
+                                window,
+                                cx,
+                            );
                         })),
                 )
                 .child(
@@ -1366,115 +1353,19 @@ fn open_settings_dialog(state: Entity<DictState>, window: &mut Window, cx: &mut 
     });
 }
 
-/// Open the main window on the Quick Translate tab and restart the guided
-/// setup card.
+/// Raise the main window and open the guided setup there.
 ///
-/// Called from the popup's "Set up" CTA, which has no settings dialog of its
-/// own. The popup shares `DictState` with the main window, so the state change
-/// is visible in both; raising the main window is what makes the result
-/// visible rather than happening behind the floating popup.
+/// Called from the popup's "Set up" CTA, which cannot host a dialog of its
+/// own: the wizard needs a normal window, not a floating popup.
 pub(crate) fn open_quick_translate_setup(state: Entity<DictState>, cx: &mut gpui::App) {
-    state.update(cx, |s, cx| {
-        s.settings_active_tab = crate::components::settings_window::TAB_QUICK_TRANSLATE;
-        s.qt_setup_done = false;
-        s.qt_setup = crate::components::qt_setup::SetupState::default();
-        cx.notify();
-    });
-
     let Some(handle) = crate::dict_window() else {
-        // Tray-only session with no dictionary window open: the state change
-        // above is still applied, so the next window shows the card.
+        // Tray-only session with no dictionary window open: nothing can host
+        // the modal until the window exists.
         return;
     };
     let _ = handle.update(cx, |_, window, cx| {
         window.activate_window();
-        open_settings_dialog(state.clone(), window, cx);
-    });
-}
-
-fn open_get_dictionaries_dialog(
-    state: Entity<DictState>,
-    window: &mut Window,
-    cx: &mut Context<DictApp>,
-) {
-    let s = state;
-    window.open_dialog(cx, move |dialog, _window, _cx| {
-        dialog
-            .title(div().child("Get Dictionaries"))
-            .w_full()
-            .h(px(560.))
-            .close_button(true)
-            .overlay_closable(false)
-            .content({
-                let s = s.clone();
-                move |content, window, cx| {
-                    let active_tab = s.read(cx).import_modal_tab;
-                    let is_importing = s.read(cx).import_files.iter().any(|f| {
-                        matches!(
-                            f.status,
-                            crate::state::ImportStatus::Copying
-                                | crate::state::ImportStatus::Indexing
-                        )
-                    });
-
-                    content.child(
-                        v_flex()
-                            .w_full()
-                            .gap(px(12.))
-                            .child(
-                                h_flex().w_full().child(
-                                    TabBar::new("import-modal-tabs")
-                                        .underline()
-                                        .selected_index(active_tab)
-                                        .cursor_pointer()
-                                        .on_click({
-                                            let ts = s.clone();
-                                            move |&ix, _window, cx| {
-                                                cx.update_entity(&ts, |s, cx| {
-                                                    s.import_modal_tab = ix;
-                                                    cx.notify();
-                                                });
-                                            }
-                                        })
-                                        .child(Tab::new().label("Download"))
-                                        .child(Tab::new().label("Import")),
-                                ),
-                            )
-                            .child(if active_tab == 0 {
-                                crate::components::download_panel::download_tab_content(
-                                    s.clone(),
-                                    window,
-                                    cx,
-                                )
-                            } else {
-                                crate::components::import_panel::import_panel_content(
-                                    s.clone(),
-                                    is_importing,
-                                    cx,
-                                )
-                            }),
-                    )
-                }
-            })
-            .footer(
-                h_flex().justify_end().child(
-                    div()
-                        .id("import-modal-done-btn")
-                        .px(px(14.))
-                        .py(px(7.))
-                        .rounded(px(6.))
-                        .text_size(px(13.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(colors::bg())
-                        .bg(colors::primary())
-                        .cursor_pointer()
-                        .hover(|s| s.opacity(0.85))
-                        .child("Done")
-                        .on_click(|_, window, cx| {
-                            window.close_dialog(cx);
-                        }),
-                ),
-            )
+        crate::components::setup::open_pending(state.clone(), window, cx);
     });
 }
 

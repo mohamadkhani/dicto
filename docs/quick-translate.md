@@ -393,27 +393,34 @@ Options panel shares the same cache and skips a fetch the tab already made.
 
 ### Guided setup
 
-With no provider configured, the tab opens on the guided card
-(`gpui/src/components/qt_setup.rs`) instead of the raw form. It has three
-steps — choose a service, get a key, connect — and the raw form stays one
-click away ("Advanced" inside the card, and the whole tab once setup is done).
+The guided setup (`gpui/src/components/setup/`) is one modal for all
+first-run work. `pending_steps` builds the walk from the saved settings and
+leaves out anything already done: the privacy choice disappears once decided,
+the dictionaries step once a dictionary exists, and the three AI steps once a
+provider answers. The list is snapshotted when the modal opens, so finishing a
+step cannot shrink the walk under the cursor.
 
-The card is global by design: it never asks which country the user is in.
-`src/settings/providers.rs` describes four services (OpenRouter, AvalAI,
-GitHub Models, a local Ollama/LM Studio server) with the endpoint, the key
-page, the starting model, and whether the service can speak. Which row appears
-first is decided by `dicto_translate::reach::probe_all`, one unauthenticated
+The modal opens automatically on launch while something is pending, replacing
+the old consent prompt and "get dictionaries" dialog. "Set up with a preset"
+in the tab header opens it later; with nothing pending it starts at the
+provider list, because changing providers is what that entry is for.
+
+`src/settings/providers.rs` describes three services (OpenRouter, GitHub
+Models, a local Ollama/LM Studio server) with the endpoint, the key page, the
+starting model, and whether the service can speak. Which row appears first is
+decided by `dicto_translate::reach::probe_all`, one unauthenticated
 `GET /models` per service with a short timeout, run off the UI thread. A row
-that answers is badged "reachable"; a 403/451 is "blocked on your network";
+that answers is labelled "reachable"; a 403/451 is "blocked on your network";
 no answer at all is "no answer". The probe does not ask for a key, and an
 authorization answer (401/402/429) still proves the network path works.
 
-The `Auto | Global | Iran` switch above the list is an override, not a
-question: `Auto` sorts by the probe result (stable, so the list does not
-shuffle while checking), while the two manual modes use a fixed order for
-when a VPN or proxy makes the probe wrong. AvalAI is a normal row, not an
-Iran-only default; OpenRouter is first in the global order and last in the
-Iran one because it answers 403 from Iranian addresses even with a valid key.
+A custom endpoint is a first-class row in the same list, with the same name +
+tagline shape as the presets. Selecting it swaps the list for a Base URL field,
+and Continue is inert until the field has a value. The key and connect steps then run exactly as for a preset, with the
+provider named "Your own service" and no key page to link to.
+
+There is no network switch to interpret: the probe decides the order on its
+own, and Test is the authoritative check when a label looks wrong.
 
 "Get a key" is a numbered walkthrough per provider plus a real link to the
 provider's key page (`cx.open_url`), and it repeats the blocked warning
@@ -497,7 +504,7 @@ Both are no-ops under `NullTelemetry` when the user has not opted in. See
 | [gpui/src/selection.rs](../gpui/src/selection.rs) | Primary/clipboard selection reading. |
 | [gpui/src/hotkey/](../gpui/src/hotkey/) | X11, Wayland-portal, and tray-fallback hotkey backends. |
 | [gpui/src/components/quick_translate_panel.rs](../gpui/src/components/quick_translate_panel.rs) | Settings tab UI. |
-| [gpui/src/components/qt_setup.rs](../gpui/src/components/qt_setup.rs) | Guided setup card: steps, network-aware ordering, failure states. |
+| [gpui/src/components/setup/](../gpui/src/components/setup/) | Guided setup card: steps, network-aware ordering, failure states. |
 | [src/settings/providers.rs](../src/settings/providers.rs) | Provider presets (endpoint, key page, starting model, speech). |
 | [translate/src/reach.rs](../translate/src/reach.rs) | Reachability probe + status classification. |
 | [gpui/src/state.rs](../gpui/src/state.rs) | `DictState`: holds the engine + the two playback controllers + `qt_popup_window`. |

@@ -11,14 +11,19 @@
 /// OpenRouter's API root, used to recognise the provider from its base URL.
 pub const OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
 
-/// Free chat models that translate well, best first. Gemma leads because it
-/// is the strongest multilingual free model; dots-3 is a user-tested
-/// fallback while its `preview` id is alive.
+/// Free chat models that answer today, best first.
+///
+/// Verified against OpenRouter on 2026-12-25: the Nemotron pair and Liquid
+/// LFM answered 200, while the Gemma free variants were rate-limited at the
+/// upstream provider (429). Gemma stays as a later preference because it is
+/// the strongest multilingual option when its pool is free; dead ids such as
+/// `dots-3-note-preview:free` and `ernie-5.5-flash-preview:free` were removed
+/// (404: no provider serves them).
 pub const FREE_TEXT_MODELS: &[&str] = &[
+    "nvidia/nemotron-3.5-lightning:free",
+    "nvidia/nemotron-3.5-super-vl:free",
+    "liquid/lfm-3-1.7b:free",
     "google/gemma-4-26b-a4b-it:free",
-    "google/gemma-4-31b-it:free",
-    "dots-studio/dots-3-note-preview:free",
-    "baidu/ernie-5.5-flash-preview:free",
 ];
 
 /// Free text-to-speech models, best English pronunciation first. Persian is
@@ -32,7 +37,7 @@ pub const FREE_TTS_MODELS: &[&str] = &[
 /// Cheap paid models used once the key has credit. Chosen so the first
 /// request does not wait behind a busy free model.
 pub const PAID_TEXT_MODELS: &[&str] = &[
-    "google/gemini-3.8-flash-lite",
+    "google/gemini-3.8-flash",
     "google/gemini-2.5-flash-lite",
     "openai/gpt-4.1-mini",
 ];
@@ -107,11 +112,11 @@ mod tests {
     fn default_is_free_on_openrouter_only() {
         assert_eq!(
             default_text_model_for(OPENROUTER_BASE_URL),
-            "google/gemma-4-26b-a4b-it:free"
+            FREE_TEXT_MODELS[0]
         );
         assert_eq!(
             default_text_model_for("https://openrouter.ai/api/v1/"),
-            "google/gemma-4-26b-a4b-it:free"
+            FREE_TEXT_MODELS[0]
         );
         assert_eq!(
             default_text_model_for("https://api.openai.com/v1"),
@@ -122,30 +127,25 @@ mod tests {
 
     #[test]
     fn picks_the_best_preference_that_exists() {
-        let available = ids(&[
-            "baidu/ernie-5.5-flash-preview:free",
-            "google/gemma-4-31b-it:free",
-        ]);
+        let available = ids(&["google/gemma-4-26b-a4b-it:free", "liquid/lfm-3-1.7b:free"]);
+        // LFM comes before Gemma in the preference order.
         assert_eq!(
             pick_text_model(true, false, &available).as_deref(),
-            Some("google/gemma-4-31b-it:free")
+            Some("liquid/lfm-3-1.7b:free")
         );
     }
 
     #[test]
     fn no_credit_beats_the_free_only_switch() {
         // The user asked for paid models, but the key cannot pay yet.
-        let available = ids(&[
-            "google/gemma-4-26b-a4b-it:free",
-            "google/gemini-3.8-flash-lite",
-        ]);
+        let available = ids(&["google/gemma-4-26b-a4b-it:free", "google/gemini-3.8-flash"]);
         assert_eq!(
             pick_text_model(false, false, &available).as_deref(),
             Some("google/gemma-4-26b-a4b-it:free")
         );
         assert_eq!(
             pick_text_model(false, true, &available).as_deref(),
-            Some("google/gemini-3.8-flash-lite")
+            Some("google/gemini-3.8-flash")
         );
     }
 

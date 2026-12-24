@@ -65,12 +65,7 @@
       <div class="grow max-w-[600px] min-w-0 basis-[440px]">
         <div class="flex items-center justify-between mb-3">
           <span class="frame-label m-0">Settings → Quick Translate · first run</span>
-          <div class="flex items-center gap-1 rounded-lg border border-line bg-surface p-0.5">
-            <button data-net="global"
-              class="px-2.5 py-1 rounded-md text-[11px] text-muted">Global network</button>
-            <button data-net="iran"
-              class="px-2.5 py-1 rounded-md text-[11px] text-muted">Iran network</button>
-          </div>
+        </div>
         </div>
         <div id="card" class="card-shadow"></div>
       </div>
@@ -80,7 +75,6 @@
         <div class="frame-label">Why this shape</div>
         <ul class="m-0 pl-4 text-[12px] leading-relaxed text-muted space-y-2">
           <li><span class="text-ink">Order by reachability.</span> No "where are you?" question; two unauthenticated <code class="text-[11px] text-primary">/models</code> probes decide. VPN users get the honest answer too.</li>
-          <li><span class="text-ink">AvalAI is not assumed.</span> It is a normal card with a plain label: Iranian provider, no VPN there, rial payment. Global users skip it.</li>
           <li><span class="text-ink">No jargon before success.</span> Base URL, model and voice live behind "Advanced". The only field is a key.</li>
           <li><span class="text-ink">Free first.</span> OpenRouter starts on a free model, and the picker can show free models only. No card is needed for the whole path: free translation, free English voice.</li>
           <li><span class="text-ink">Voice splits by language.</span> English pronunciation is the common need. The translation side falls back to the system voice when the provider has no voice for that language.</li>
@@ -90,7 +84,6 @@
         <div class="frame-label mt-6">Provider facts</div>
         <ul class="m-0 pl-4 text-[12px] leading-relaxed text-muted space-y-1.5">
           <li>OpenRouter: free <code class="text-[11px]">:free</code> models; 20 requests a minute and 50 a day, shared by translation and voice. A one-time $10 top-up raises the day to 1000. The API answers 403 from Iranian IPs.</li>
-          <li>AvalAI: OpenAI-compatible; 200k toman signup credit with phone verification; Gemini 3.8 TTS speaks Persian.</li>
           <li>GitHub Models: 150 requests/day, text only; the system voice speaks.</li>
           <li>Ollama + Piper: offline, free, English and Persian voice packs.</li>
         </ul>
@@ -132,7 +125,6 @@ const PROVIDERS = {
       'Open <b>Settings → Keys</b> and choose <b>Create key</b>.',
       'Copy it now — the full key is shown only once.',
     ],
-    note: 'Blocked in Iran: the API answers 403 even with a valid key.',
     model: 'google/gemma-4-26b-a4b-it:free',
     models: [
       { id: 'google/gemma-4-26b-a4b-it:free', name: 'Gemma 4 26B', free: true },
@@ -145,31 +137,8 @@ const PROVIDERS = {
       en: { id: 'fish-audio/s2.1-pro-free:free', label: 'Fish Audio S2.1 Pro (free)', free: true },
       fa: null,
     },
-    reach: { global: 'ok', iran: 'blocked' },
+    reach: 'ok',
     signupNote: 'Free models need no card. The day allows 50 free requests across translation and voice.',
-  },
-  avalai: {
-    id: 'avalai',
-    name: 'AvalAI',
-    tagline: 'Iranian gateway: no VPN, rial payment, Persian voice.',
-    badges: [{ text: 'Works in Iran', tone: 'ok' }, { text: 'One key for both', tone: 'primary' }],
-    keyed: true,
-    base: 'https://api.avalai.ir/v1',
-    keyUrl: 'https://chat.avalai.ir/platform/api-keys',
-    keyLabel: 'Open AvalAI API keys',
-    steps: [
-      'Create an account. Verify your phone number to get 200,000 toman of credit.',
-      'Open <b>API Keys</b> and choose <b>Create key</b>.',
-      'Copy it now — the full key is shown only once.',
-    ],
-    note: 'Email-only signup works too, with 25,000 toman of credit.',
-    model: 'gemini-2.5-flash-lite',
-    voices: {
-      en: { id: 'gemini-3.8-flash-lite-tts', label: 'Gemini 3.8 Flash-Lite TTS', free: false },
-      fa: { id: 'gemini-3.8-flash-lite-tts', label: 'Gemini 3.8 Flash-Lite TTS', free: false },
-    },
-    reach: { global: 'ok', iran: 'ok' },
-    signupNote: 'No credit card. Iranian phone number and rial payment.',
   },
   github: {
     id: 'github',
@@ -188,7 +157,7 @@ const PROVIDERS = {
     note: '150 requests per day. Speak falls back to the system voice.',
     model: 'openai/gpt-4.1-mini',
     voices: { en: null, fa: null },
-    reach: { global: 'ok', iran: 'ok' },
+    reach: 'ok',
     signupNote: 'No payment. Rate-limited per day.',
   },
   local: {
@@ -210,19 +179,15 @@ const PROVIDERS = {
       en: { id: 'piper-en_US-lessac', label: 'Piper en_US (offline)', free: true },
       fa: { id: 'piper-fa_IR-amir', label: 'Piper fa_IR (offline)', free: true },
     },
-    reach: { global: 'ok', iran: 'ok' },
+    reach: 'ok',
     signupNote: 'Free. Needs disk space and some RAM.',
   },
 };
 
-const ORDER = {
-  global: ['openrouter', 'avalai', 'github', 'local'],
-  iran: ['avalai', 'openrouter', 'github', 'local'],
-};
+const ORDER = ['openrouter', 'github', 'local'];
 
 /* ----------------------------------------------------------------- state */
 const state = {
-  net: 'global',
   reach: {},          // id -> 'checking' | 'ok' | 'blocked'
   provider: null,
   model: null,        // selected translation model id
@@ -238,9 +203,8 @@ const state = {
 };
 
 /* Deep link for reviewing one state:
-   ?net=iran&provider=avalai&step=3&test=ok&advanced=1 */
+   ?provider=openrouter&step=3&test=ok&advanced=1 */
 const params = new URLSearchParams(location.search);
-if (params.get('net') === 'global' || params.get('net') === 'iran') state.net = params.get('net');
 if (PROVIDERS[params.get('provider')]) state.provider = params.get('provider');
 if (state.provider) state.model = PROVIDERS[state.provider].model;
 if (params.get('model') && PROVIDERS[state.provider]?.models?.some((m) => m.id === params.get('model'))) {
@@ -402,7 +366,7 @@ function renderCard() {
 
 function renderChoose() {
   return `<div class="space-y-2">
-    ${ORDER[state.net].map((id) => {
+    ${ORDER.map((id) => {
       const p = PROVIDERS[id];
       const r = state.reach[id];
       const status =
@@ -454,7 +418,7 @@ function renderGetKey(p) {
       <span class="text-[11px] text-muted">opens in your browser</span>
     </a>
     <div class="text-[11px] text-muted">${p.signupNote}</div>
-    ${p.reach[state.net] === 'blocked' ? `
+    ${p.reach === 'blocked' ? `
       <div class="rounded-md border border-warn/40 bg-warn/5 px-3 py-2 text-[11px] text-warn leading-relaxed">
         This service does not answer from your network. A VPN is required. If you do not have one,
         go back and pick a provider marked <span class="text-ink">reachable</span>.
@@ -471,7 +435,7 @@ function testMessage() {
     case 'running': return `<div class="flex items-center gap-2 text-[11px] text-muted"><span class="animate-spin inline-block size-3 rounded-full border border-muted border-t-transparent"></span> Testing…</div>`;
     case 'ok':      return `<div class="text-[11px] text-ok">✓ Connected. The key works.</div>`;
     case 'denied':  return `<div class="text-[11px] text-danger">✗ The key was rejected. Copy it again from the provider page — extra spaces count.</div>`;
-    case 'blocked': return `<div class="text-[11px] text-danger">✗ This service is blocked on your network. Pick AvalAI instead, or turn on your VPN.</div>`;
+    case 'blocked': return `<div class="text-[11px] text-danger">✗ This service is blocked on your network. Pick a provider marked reachable, or turn on your VPN.</div>`;
     case 'rate':    return `<div class="text-[11px] text-warn">⚠ Too many requests right now. Wait ten seconds and test again.</div>`;
     default:        return `<div class="text-[11px] text-muted">Nothing is sent until you press Test.</div>`;
   }
@@ -631,26 +595,19 @@ function renderAll() {
   // keep the caret in the key field while typing
   const key = document.getElementById('key');
   if (key && document.activeElement !== key && state.key) key.value = state.key;
-  document.querySelectorAll('[data-net]').forEach((b) => {
-    const on = b.dataset.net === state.net;
-    b.className = `px-2.5 py-1 rounded-md text-[11px] transition ${on ? 'bg-elevated text-ink' : 'text-muted hover:text-ink'}`;
-  });
 }
 
 function probe() {
-  const ids = ORDER[state.net];
+  const ids = ORDER;
   ids.forEach((id) => { state.reach[id] = 'checking'; });
   renderAll();
   setTimeout(() => {
-    ids.forEach((id) => { state.reach[id] = PROVIDERS[id].reach[state.net]; });
+    ids.forEach((id) => { state.reach[id] = PROVIDERS[id].reach; });
     renderAll();
   }, 700);
 }
 
 document.addEventListener('click', (e) => {
-  const net = e.target.closest('[data-net]');
-  if (net) { state.net = net.dataset.net; state.provider = null; state.step = 1; state.test = 'idle'; probe(); return; }
-
   const model = e.target.closest('[data-model]');
   if (model) { state.model = model.dataset.model; renderAll(); return; }
 
@@ -678,7 +635,7 @@ document.addEventListener('click', (e) => {
     const p = PROVIDERS[state.provider];
     state.test = 'running'; renderAll();
     setTimeout(() => {
-      if (state.net === 'iran' && p.reach.iran === 'blocked') state.test = 'blocked';
+      if (p.reach === 'blocked') state.test = 'blocked';
       else state.test = 'ok';
       renderAll();
     }, 850);
