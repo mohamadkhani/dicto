@@ -307,7 +307,15 @@ struct ChatRequest<'a> {
     model: &'a str,
     messages: Vec<ChatMessage<'a>>,
     temperature: f32,
+    /// Without a bound, OpenRouter reserves the model's full context for its
+    /// cost check and answers 402 ("can only afford N tokens") even on a
+    /// funded key. A translation never needs the whole context.
+    max_tokens: u32,
 }
+
+/// Output budget for one translation. Generous for a 10k-character input,
+/// small enough that a low-budget key can pay for it.
+const MAX_OUTPUT_TOKENS: u32 = 4096;
 
 #[derive(Serialize)]
 struct ChatMessage<'a> {
@@ -381,6 +389,7 @@ impl Translator for OpenaiTranslator {
         let body = ChatRequest {
             model: &self.model,
             temperature: 0.3,
+            max_tokens: MAX_OUTPUT_TOKENS,
             messages: vec![
                 ChatMessage {
                     role: "system",
