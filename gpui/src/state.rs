@@ -141,6 +141,11 @@ pub struct DictState {
     /// polls `poll_progress()` on a timer to drive each seek bar.
     pub playback_source: crate::playback::PlaybackController,
     pub playback_translation: crate::playback::PlaybackController,
+    /// The two voice samples on the wizard's connected screen
+    /// (`qt-voice-sample-en` / `qt-voice-sample-fa`). Kept off the popup
+    /// slots so a sample never overwrites or pauses popup audio.
+    pub playback_sample_en: crate::playback::PlaybackController,
+    pub playback_sample_fa: crate::playback::PlaybackController,
 
     /// Editable text-input states for the Quick Translate settings fields.
     /// Lazily created on first render of the settings tab and persisted so
@@ -379,6 +384,8 @@ impl DictState {
             qt_setup,
             playback_source: crate::playback::PlaybackController::default(),
             playback_translation: crate::playback::PlaybackController::default(),
+            playback_sample_en: crate::playback::PlaybackController::default(),
+            playback_sample_fa: crate::playback::PlaybackController::default(),
         };
 
         // Reconcile the OS-level shortcut state with the settings on
@@ -560,6 +567,36 @@ impl DictState {
         self.playback_source.invalidate_on_change(source, tts_key);
         self.playback_translation
             .invalidate_on_change(translation, tts_key);
+        // The wizard samples have no text slot of their own to compare, but
+        // a TTS settings change still makes a playing sample stale.
+        self.playback_sample_en.invalidate_on_change(None, tts_key);
+        self.playback_sample_fa.invalidate_on_change(None, tts_key);
+    }
+
+    /// Stop both wizard voice samples and clear their clips. Called whenever
+    /// the setup dialog closes or moves off the connected screen, so audio
+    /// cannot keep playing after its button is gone.
+    pub fn stop_sample_clips(&mut self) {
+        self.playback_sample_en.stop();
+        self.playback_sample_fa.stop();
+    }
+
+    /// Refresh the wizard voice samples on the main-window poll tick and
+    /// report whether either was loading or playing before the tick (the
+    /// caller repaints while true so Loading → Playing → Ended shows up).
+    pub fn poll_sample_clips(&mut self) -> bool {
+        use crate::playback::PlaybackState;
+
+        let busy = |c: &crate::playback::PlaybackController| {
+            matches!(
+                c.snapshot().0,
+                PlaybackState::Playing { .. } | PlaybackState::Loading
+            )
+        };
+        let was_busy = busy(&self.playback_sample_en) || busy(&self.playback_sample_fa);
+        self.playback_sample_en.poll_progress();
+        self.playback_sample_fa.poll_progress();
+        was_busy
     }
 
     /// Convenience: invalidate using the current `settings.tts` key (for

@@ -266,25 +266,31 @@ pub(crate) fn playback_controls(
     }
 }
 
-/// Spawn the synthesis + install pipeline on the background executor.
+/// Spawn the synthesis + install pipeline for one playback controller.
 ///
 /// The clip text arrives pre-split into sentence chunks; they are synthesized
 /// IN ORDER, and each chunk's bytes are installed the moment they land — so
 /// playback starts after the FIRST chunk (not the whole text), while later
 /// chunks synthesize behind it. The controller rejects stale installs (a new
 /// load/close happened meanwhile) via the generation tag, which ends the loop.
-fn spawn_speak(
-    slot: Slot,
+///
+/// `controller` / `controller_mut` select which `PlaybackController` on
+/// `DictState` this clip belongs to, so the popup's two slots and the
+/// wizard's voice samples share one pipeline.
+pub(crate) fn spawn_speak_on(
     state: Entity<DictState>,
+    controller: fn(&DictState) -> &crate::playback::PlaybackController,
+    controller_mut: fn(&mut DictState) -> &mut crate::playback::PlaybackController,
     text: String,
     lang: Option<String>,
     tts: mdict_rs::settings::TtsSettings,
     cx: &mut gpui::App,
 ) {
-    // Read the controller's decision via the entity (slot picks source/translation).
-    let action =
-        slot.controller(state.read(cx))
-            .start_load(text.clone(), lang.clone(), Some(tts.clone()));
+    let action = controller(state.read(cx)).start_load(text, lang, Some(tts));
+    // `start_load` moved the controller to Loading (or replayed a cached
+    // clip): repaint so the spinner/Playing state shows up even before the
+    // first chunk lands.
+    state.update(cx, |_, cx| cx.notify());
     if let crate::playback::LoadAction::Synthesize {
         generation,
         chunks,
@@ -306,8 +312,10 @@ fn spawn_speak(
                     Ok(bytes) => {
                         // install_chunk returns false only for a stale
                         // generation (a newer load/close happened).
-                        let accepted = cx.update_entity(&state, |s, _cx| {
-                            slot.controller_mut(s).install_chunk(generation, i, bytes)
+                        let accepted = cx.update_entity(&state, |s, cx| {
+                            let accepted = controller_mut(s).install_chunk(generation, i, bytes);
+                            cx.notify();
+                            accepted
                         });
                         if !accepted {
                             return;
@@ -316,8 +324,9 @@ fn spawn_speak(
                     Err(e) => {
                         // `fail` surfaces the error only while nothing has
                         // played; mid-clip it degrades to an early end.
-                        cx.update_entity(&state, |s, _cx| {
-                            slot.controller_mut(s).fail(e.to_string());
+                        cx.update_entity(&state, |s, cx| {
+                            controller_mut(s).fail(e.to_string());
+                            cx.notify();
                         });
                         return;
                     }
@@ -326,6 +335,31 @@ fn spawn_speak(
         })
         .detach();
     }
+}
+
+fn spawn_speak(
+    slot: Slot,
+    state: Entity<DictState>,
+    text: String,
+    lang: Option<String>,
+    tts: mdict_rs::settings::TtsSettings,
+    cx: &mut gpui::App,
+) {
+    let (controller, controller_mut) = match slot {
+        Slot::Source => (
+            (|s: &DictState| &s.playback_source)
+                as fn(&DictState) -> &crate::playback::PlaybackController,
+            (|s: &mut DictState| &mut s.playback_source)
+                as fn(&mut DictState) -> &mut crate::playback::PlaybackController,
+        ),
+        Slot::Translation => (
+            (|s: &DictState| &s.playback_translation)
+                as fn(&DictState) -> &crate::playback::PlaybackController,
+            (|s: &mut DictState| &mut s.playback_translation)
+                as fn(&mut DictState) -> &mut crate::playback::PlaybackController,
+        ),
+    };
+    spawn_speak_on(state, controller, controller_mut, text, lang, tts, cx);
 }
 
 /// Clickable seek bar showing playback progress. Click position sets the seek

@@ -8,11 +8,13 @@
 
 use gpui::{
     AppContext as _, AsyncApp, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
+    prelude::FluentBuilder as _, px,
 };
+use gpui_component::Sizable as _;
 use gpui_component::WindowExt as _;
 use gpui_component::scroll::ScrollableElement as _;
-use gpui_component::{h_flex, v_flex};
+use gpui_component::{Icon, IconName, h_flex, v_flex};
 use mdict_rs::settings::providers::{self, PRESETS, ProviderPreset};
 
 use crate::colors;
@@ -99,17 +101,32 @@ pub fn setup_card(
         .gap(px(10.))
         .w_full();
 
-    content = content.child(stepper(&setup, &state));
+    // One top-level step (AI alone, e.g. the settings assistant on a
+    // configured install) would be a row with a single circle: skip it and
+    // let the sub-steps be the progress row.
+    if setup.steps.len() > 1 {
+        content = content.child(stepper(&setup, &state, window));
+    }
 
-    content = content.child(match setup.current() {
-        WizardStep::Privacy => privacy_step(&state),
-        WizardStep::Dictionaries => dictionaries_step(&state, &setup, window, cx),
-        WizardStep::Provider => choose_body(&state, &setup, cx),
-        WizardStep::Key => key_body(&state, provider, cx),
-        WizardStep::Connect => connect_body(&state, &setup, provider, window, cx),
-    });
+    if setup.current() == WizardStep::Ai {
+        // When AI is the only top-level step (e.g. the settings assistant on
+        // a configured install), the main card is hidden: the sub-steps then
+        // carry the progress display and get the prominent card style.
+        content = content.child(ai_stepper(&setup, &state, window, setup.steps.len() == 1));
+        content = content.child(match setup.ai_step {
+            AiStep::Provider => choose_body(&state, &setup, cx),
+            AiStep::Key => key_body(&state, provider, window, cx),
+            AiStep::Connect => connect_body(&state, &setup, provider, window, cx),
+        });
+    } else {
+        content = content.child(match setup.current() {
+            WizardStep::Privacy => privacy_step(&state),
+            WizardStep::Dictionaries => dictionaries_step(&state, &setup, window, cx),
+            WizardStep::Ai => unreachable!("handled above"),
+        });
+    }
 
-    if setup.current() == WizardStep::Provider {
+    if setup.current() == WizardStep::Ai && setup.ai_step == AiStep::Provider {
         content = content.child(
             div()
                 .text_size(px(12.))
@@ -123,17 +140,266 @@ pub fn setup_card(
     content.into_any_element()
 }
 
-fn stepper(setup: &SetupState, state: &Entity<DictState>) -> gpui::AnyElement {
-    let mut row = h_flex()
-        .w_full()
-        .h(px(24.))
-        .items_center()
-        .gap(px(6.))
-        .flex_wrap();
+/// Vertical shift that puts a digit's ink in the middle of its line box.
+///
+/// GPUI centres the line box on the baseline, and the baseline sits so that
+/// the font's ascent is above it and its descent below it. A digit's ink is
+/// much shorter than that ascent, so its centre ends up above the box
+/// centre by `(ascent - descent - ink_height) / 2`. Moving the digit down
+/// by that amount centres the visible ink, not the em box. `descent` is
+/// reported with a negative sign on some backends, so its magnitude is used.
+fn digit_nudge(window: &Window, font_size: gpui::Pixels) -> gpui::Pixels {
+    let text_system = window.text_system();
+    let font_id = text_system.resolve_font(&window.text_style().font());
+    let ascent = text_system.ascent(font_id, font_size);
+    let descent = text_system.descent(font_id, font_size).abs();
+    // Vazirmatn's lining digits reach ~90% of cap height.
+    let ink_height = text_system.cap_height(font_id, font_size) * 0.9;
+    (descent + ink_height - ascent) / 2.
+}
 
+/// A round badge with a number, the digit centred on its ink.
+fn numbered_circle(
+    window: &Window,
+    number: usize,
+    diameter: f32,
+    font_size: f32,
+    color: gpui::Hsla,
+) -> gpui::AnyElement {
+    h_flex()
+        .size(px(diameter))
+        .items_center()
+        .justify_center()
+        .rounded(px(diameter / 2.))
+        .border_1()
+        .border_color(color)
+        .child(
+            div()
+                .relative()
+                .top(digit_nudge(window, px(font_size)))
+                .text_size(px(font_size))
+                .text_color(color)
+                .child(SharedString::from(number.to_string())),
+        )
+        .into_any_element()
+}
+
+/// A filled variant for the active level-1 step.
+fn numbered_circle_filled(
+    window: &Window,
+    number: usize,
+    diameter: f32,
+    font_size: f32,
+) -> gpui::AnyElement {
+    h_flex()
+        .size(px(diameter))
+        .items_center()
+        .justify_center()
+        .rounded(px(diameter / 2.))
+        .bg(colors::primary())
+        .child(
+            div()
+                .relative()
+                .top(digit_nudge(window, px(font_size)))
+                .text_size(px(font_size))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(colors::bg())
+                .child(SharedString::from(number.to_string())),
+        )
+        .into_any_element()
+}
+
+/// A round badge with a check mark (SVG, so it is centred by the box).
+fn check_circle(diameter: f32, color: gpui::Hsla) -> gpui::AnyElement {
+    h_flex()
+        .size(px(diameter))
+        .items_center()
+        .justify_center()
+        .rounded(px(diameter / 2.))
+        .border_1()
+        .border_color(color)
+        .child(
+            Icon::new(IconName::Check)
+                .text_color(color)
+                .size(px(diameter * 0.58)),
+        )
+        .into_any_element()
+}
+
+/// Where a stepper segment goes when clicked. Only finished steps get a
+/// click target (to revisit them); the current and future segments do not.
+#[derive(Clone, Copy)]
+enum StepAction {
+    Top(WizardStep),
+    Ai(AiStep),
+}
+
+/// Inputs for one prominent stepper segment.
+struct SegmentProps<'a> {
+    id: String,
+    label: &'static str,
+    number: usize,
+    done: bool,
+    active: bool,
+    action: StepAction,
+    state: &'a Entity<DictState>,
+}
+
+/// One segment of the prominent card stepper.
+///
+/// The same visual language for level 1 (the wizard's main steps) and for
+/// level 2 when it stands alone (AI as the only step): a surface card with
+/// equal-width segments, a small numbered (or checked) circle, and a primary
+/// tint on the active segment.
+fn step_segment(window: &Window, p: SegmentProps<'_>) -> gpui::AnyElement {
+    let SegmentProps {
+        id,
+        label,
+        number,
+        done,
+        active,
+        action,
+        state,
+    } = p;
+    let color = if done {
+        colors::success()
+    } else if active {
+        colors::text()
+    } else {
+        colors::text_secondary()
+    };
+    let badge = if done {
+        check_circle(18., color)
+    } else if active {
+        numbered_circle_filled(window, number, 18., 10.)
+    } else {
+        numbered_circle(window, number, 18., 10., color)
+    };
+
+    let seg = h_flex()
+        .flex_1()
+        .h(px(32.))
+        .items_center()
+        .justify_center()
+        .gap(px(6.))
+        .rounded(px(6.))
+        .child(badge)
+        .child(
+            div()
+                .text_size(px(12.))
+                .text_color(color)
+                .when(active, |d| d.font_weight(FontWeight::SEMIBOLD))
+                .child(SharedString::from(label)),
+        );
+    let seg = if active {
+        seg.bg(colors::primary().opacity(0.14))
+            .border_1()
+            .border_color(colors::primary().opacity(0.45))
+    } else if done {
+        seg.hover(|h| h.bg(colors::hover()))
+    } else {
+        seg
+    };
+
+    if done {
+        let go_state = state.clone();
+        seg.id(SharedString::from(id))
+            .cursor_pointer()
+            .on_click(move |_, _, cx| {
+                go_state.update(cx, |s, cx| {
+                    // A sample button disappears when leaving the connected
+                    // screen; its audio must not keep playing under the next
+                    // step.
+                    s.stop_sample_clips();
+                    match action {
+                        StepAction::Top(step) => s.qt_setup.go_to(step),
+                        StepAction::Ai(step) => s.qt_setup.go_to_ai(step),
+                    }
+                    cx.notify();
+                });
+            })
+            .into_any_element()
+    } else {
+        seg.into_any_element()
+    }
+}
+
+/// The prominent progress row: a surface card with equal-width segments.
+fn stepper(setup: &SetupState, state: &Entity<DictState>, window: &Window) -> gpui::AnyElement {
+    let mut row = h_flex().w_full().items_center().gap(px(4.));
     for (ix, step) in setup.steps.iter().enumerate() {
-        let done = ix < setup.cursor;
-        let active = ix == setup.cursor;
+        row = row.child(step_segment(
+            window,
+            SegmentProps {
+                id: format!("qt-wizard-step-{ix}"),
+                label: step.label(),
+                number: ix + 1,
+                done: ix < setup.cursor,
+                active: ix == setup.cursor,
+                action: StepAction::Top(*step),
+                state,
+            },
+        ));
+    }
+
+    v_flex()
+        .w_full()
+        .p(px(4.))
+        .rounded(px(8.))
+        .bg(colors::surface())
+        .border_1()
+        .border_color(colors::border())
+        .child(row)
+        .into_any_element()
+}
+
+/// The AI step's sub-steps: Provider → Key → Connect.
+///
+/// Next to the main stepper it is a quiet breadcrumb — no card, no numbers,
+/// so it never competes with the real progress row. When AI is the only
+/// step (the main stepper is hidden) it takes the prominent card style so
+/// the user can still see where they are in the three sub-steps.
+fn ai_stepper(
+    setup: &SetupState,
+    state: &Entity<DictState>,
+    window: &Window,
+    prominent: bool,
+) -> gpui::AnyElement {
+    const ORDER: [AiStep; 3] = [AiStep::Provider, AiStep::Key, AiStep::Connect];
+    let pos = |step: AiStep| ORDER.iter().position(|s| *s == step).unwrap_or(0);
+    let current = pos(setup.ai_step);
+
+    if prominent {
+        let mut row = h_flex().w_full().items_center().gap(px(4.));
+        for (ix, step) in ORDER.iter().enumerate() {
+            row = row.child(step_segment(
+                window,
+                SegmentProps {
+                    id: format!("qt-wizard-ai-step-{ix}"),
+                    label: step.label(),
+                    number: ix + 1,
+                    done: ix < current,
+                    active: ix == current,
+                    action: StepAction::Ai(*step),
+                    state,
+                },
+            ));
+        }
+        return v_flex()
+            .w_full()
+            .p(px(4.))
+            .rounded(px(8.))
+            .bg(colors::surface())
+            .border_1()
+            .border_color(colors::border())
+            .child(row)
+            .into_any_element();
+    }
+
+    let mut row = h_flex().items_center().gap(px(6.));
+    for (ix, step) in ORDER.iter().enumerate() {
+        let done = ix < current;
+        let active = ix == current;
         let color = if done {
             colors::success()
         } else if active {
@@ -142,40 +408,21 @@ fn stepper(setup: &SetupState, state: &Entity<DictState>) -> gpui::AnyElement {
             colors::text_secondary()
         };
 
-        let mark = if done {
-            "✓".to_string()
-        } else {
-            (ix + 1).to_string()
-        };
-        let circle = v_flex()
-            .size(px(18.))
-            .justify_center()
-            .rounded(px(9.))
-            .border_1()
-            .border_color(color)
-            .child(
-                div()
-                    .w_full()
-                    .text_align(gpui::TextAlign::Center)
-                    .line_height(px(12.))
-                    .text_size(px(10.))
-                    .text_color(color)
-                    .child(SharedString::from(mark)),
-            );
-
-        let item = h_flex().items_center().gap(px(5.)).child(circle).child(
-            div()
-                .text_size(px(12.))
-                .text_color(color)
-                .child(SharedString::from(step.label())),
-        );
+        let label = div()
+            .text_size(px(11.))
+            .text_color(color)
+            .when(active, |d| d.font_weight(FontWeight::SEMIBOLD))
+            .child(SharedString::from(step.label()));
+        let item = h_flex().items_center().child(label);
         let item = if done {
             let go_state = state.clone();
-            item.id(SharedString::from(format!("qt-wizard-step-{ix}")))
+            let target = *step;
+            item.id(SharedString::from(format!("qt-wizard-ai-step-{ix}")))
                 .cursor_pointer()
                 .on_click(move |_, _, cx| {
                     go_state.update(cx, |s, cx| {
-                        s.qt_setup.cursor = ix;
+                        s.stop_sample_clips();
+                        s.qt_setup.go_to_ai(target);
                         cx.notify();
                     });
                 })
@@ -185,12 +432,17 @@ fn stepper(setup: &SetupState, state: &Entity<DictState>) -> gpui::AnyElement {
         };
         row = row.child(item);
 
-        if ix + 1 < setup.steps.len() {
-            row = row.child(div().w(px(10.)).h(px(1.)).bg(colors::border()));
+        if ix + 1 < ORDER.len() {
+            row = row.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(colors::border())
+                    .child(SharedString::from("›")),
+            );
         }
     }
 
-    row.into_any_element()
+    h_flex().w_full().py(px(2.)).child(row).into_any_element()
 }
 
 /// First-run privacy choice, reusing the consent dialog's explanation.
@@ -296,7 +548,7 @@ fn choose_body(
             .find(|(id, _)| *id == preset.id)
             .and_then(|(_, r)| *r);
         // Every preset is followed by the custom row, so the divider stays.
-        list = list.child(provider_row(state, preset, reach, setup.probing, false));
+        list = list.child(provider_row(state, preset, reach, setup.probing));
     }
     list = list.child(custom_provider_row(state));
 
@@ -428,12 +680,11 @@ fn provider_row(
     preset: &'static ProviderPreset,
     reach: Option<dicto_translate::reach::Reach>,
     probing: bool,
-    is_last: bool,
 ) -> gpui::AnyElement {
     let state = state.clone();
     let id = preset.id;
 
-    let mut row = h_flex()
+    let row = h_flex()
         .id(SharedString::from(format!("qt-setup-pick-{id}")))
         .w_full()
         .items_center()
@@ -442,10 +693,9 @@ fn provider_row(
         .px(px(12.))
         .py(px(9.))
         .cursor_pointer()
-        .hover(|s| s.bg(colors::hover()));
-    if !is_last {
-        row = row.border_b_1().border_color(colors::border());
-    }
+        .hover(|s| s.bg(colors::hover()))
+        .border_b_1()
+        .border_color(colors::border());
 
     let mut name_row = h_flex().items_center().gap(px(8.)).flex_wrap().child(
         div()
@@ -480,7 +730,7 @@ fn provider_row(
         let (key, voice_key) = state.update(cx, |s, cx| {
             providers::apply(preset, &mut s.quick_translate);
             s.qt_setup.provider = Some(id);
-            s.qt_setup.go_to(WizardStep::Key);
+            s.qt_setup.go_to_ai(AiStep::Key);
             s.qt_setup.connected = false;
             s.qt_setup.advanced = false;
             s.qt_translation_test = QtKeyTest::Idle;
@@ -505,6 +755,7 @@ fn provider_row(
 fn key_body(
     state: &Entity<DictState>,
     provider: Option<&'static ProviderPreset>,
+    window: &Window,
     cx: &mut gpui::App,
 ) -> gpui::AnyElement {
     let Some(provider) = provider else {
@@ -527,23 +778,13 @@ fn key_body(
             h_flex()
                 .items_start()
                 .gap(px(8.))
-                .child(
-                    v_flex()
-                        .size(px(16.))
-                        .justify_center()
-                        .rounded(px(8.))
-                        .border_1()
-                        .border_color(colors::border())
-                        .child(
-                            div()
-                                .w_full()
-                                .text_align(gpui::TextAlign::Center)
-                                .line_height(px(12.))
-                                .text_size(px(10.))
-                                .text_color(colors::text_secondary())
-                                .child(SharedString::from((ix + 1).to_string())),
-                        ),
-                )
+                .child(numbered_circle(
+                    window,
+                    ix + 1,
+                    16.,
+                    10.,
+                    colors::text_secondary(),
+                ))
                 .child(
                     div()
                         .flex_1()
@@ -1192,7 +1433,13 @@ fn voice_section(
                     })),
             );
         if speaks {
+            let snapshot = if lang == "en" {
+                state.read(cx).playback_sample_en.snapshot()
+            } else {
+                state.read(cx).playback_sample_fa.snapshot()
+            };
             row = row.child(play_sample_button(
+                state,
                 match lang {
                     "en" => "qt-voice-sample-en",
                     _ => "qt-voice-sample-fa",
@@ -1200,6 +1447,7 @@ fn voice_section(
                 lang,
                 sample.to_string(),
                 tts,
+                snapshot,
             ));
         }
         section = section.child(row);
@@ -1217,6 +1465,7 @@ fn voice_section(
 /// Leave a working configuration behind and close the setup modal.
 fn finish_setup(state: Entity<DictState>, window: &mut Window, cx: &mut gpui::App) {
     state.update(cx, |s, cx| {
+        s.stop_sample_clips();
         s.qt_setup.connected = false;
         s.qt_setup.advanced = false;
         // The wizard exists to turn the feature on: leaving it off after a
@@ -1268,6 +1517,7 @@ fn open_with_steps(
     cx: &mut gpui::App,
 ) {
     state.update(cx, |s, _| {
+        s.stop_sample_clips();
         s.qt_setup = setup;
         s.qt_translation_test = QtKeyTest::Idle;
     });
@@ -1276,33 +1526,48 @@ fn open_with_steps(
     // default window and cut the bottom of the dialog.
     let viewport_h = f32::from(window.viewport_size().height);
     let dialog_h = (viewport_h - 120.).clamp(420., 600.);
-    let body_h = dialog_h - 104.;
 
+    let close_state = state.clone();
     window.open_dialog(cx, move |dialog, _window, _cx| {
         let state = state.clone();
+        let close_state = close_state.clone();
         dialog
             .title(div().child("Set up Dicto"))
             .w(px(560.))
             .h(px(dialog_h))
             .close_button(true)
             .overlay_closable(true)
+            // The dialog can close without going through our buttons (X,
+            // Escape, overlay click): stop a sample that is still playing
+            // so audio does not outlive its button.
+            .on_close(move |_, _, cx| {
+                close_state.update(cx, |s, cx| {
+                    s.stop_sample_clips();
+                    cx.notify();
+                });
+            })
             .content(move |content, window, cx| {
                 // Body scrolls, actions stay put: the primary action must
                 // never be below the fold, and a step that happens to be the
-                // last one still has a way out.
+                // last one still has a way out. The column takes whatever
+                // height the dialog's content area has, rather than a
+                // guessed fixed height — a guess smaller than the real area
+                // left an empty strip under the action bar and made a short
+                // step scroll by that difference.
                 content.child(
                     v_flex()
-                        .h(px(body_h))
+                        .flex_1()
+                        .min_h(px(0.))
                         .w_full()
                         .child(
-                            div()
-                                .id("qt-setup-modal")
-                                .flex_1()
-                                .min_h(px(0.))
-                                .w_full()
-                                .p(px(16.))
-                                .overflow_y_scrollbar()
-                                .child(setup_card(state.clone(), window, cx)),
+                            div().flex_1().min_h(px(0.)).w_full().child(
+                                div()
+                                    .id("qt-setup-modal")
+                                    .size_full()
+                                    .p(px(16.))
+                                    .overflow_y_scrollbar()
+                                    .child(setup_card(state.clone(), window, cx)),
+                            ),
                         )
                         .child(action_bar(&state, cx)),
                 )
@@ -1315,10 +1580,13 @@ fn action_bar(state: &Entity<DictState>, cx: &mut gpui::App) -> gpui::AnyElement
     use mdict_rs::settings::TelemetryConsent;
 
     let setup = state.read(cx).qt_setup.clone();
-    let last = setup.cursor + 1 >= setup.steps.len();
-    let continue_label = if last { "Finish" } else { "Continue" };
+    let next_label = if setup.at_end() { "Finish" } else { "Next" };
+    // The privacy and dictionary screens have no Back button: privacy is
+    // decided by Allow / Don't Allow, and nothing comes before the
+    // dictionary screen.
+    let current = setup.current();
 
-    let actions = match setup.current() {
+    let actions = match current {
         WizardStep::Privacy => {
             let deny = state.clone();
             let allow = state.clone();
@@ -1353,152 +1621,159 @@ fn action_bar(state: &Entity<DictState>, cx: &mut gpui::App) -> gpui::AnyElement
             h_flex()
                 .child(primary_button_win(
                     "qt-wizard-dict-next",
-                    continue_label,
+                    next_label,
                     move |window, cx| advance_or_close(&next, window, cx),
                 ))
                 .into_any_element()
         }
-        WizardStep::Provider => {
-            // The rows themselves move the walk on. Only the custom form has
-            // something to submit, and only once it has a URL.
-            if setup.provider == Some(providers::CUSTOM.id) {
-                let ready = !state
-                    .read(cx)
-                    .quick_translate
-                    .api_base_url
-                    .trim()
-                    .is_empty();
-                if ready {
-                    let next = state.clone();
-                    h_flex()
-                        .child(primary_button_win(
-                            "qt-wizard-custom-next",
-                            continue_label,
-                            move |window, cx| advance_or_close(&next, window, cx),
-                        ))
-                        .into_any_element()
-                } else {
-                    h_flex()
-                        .child(
-                            div()
-                                .px(px(12.))
-                                .py(px(5.))
-                                .rounded(px(6.))
-                                .text_size(px(13.))
-                                .text_color(colors::text_secondary())
-                                .border_1()
-                                .border_color(colors::border())
-                                .opacity(0.5)
-                                .child(SharedString::from("Continue")),
-                        )
-                        .into_any_element()
-                }
-            } else {
-                h_flex().into_any_element()
-            }
-        }
-        WizardStep::Key => {
-            let back = state.clone();
-            let next = state.clone();
-            let provider = setup.provider.and_then(preset);
-            let label = if provider.is_some_and(|p| p.keyed()) {
-                "I have a key"
-            } else {
-                "It's running — test it"
-            };
-            h_flex()
-                .gap(px(8.))
-                .child(ghost_button_win(
-                    "qt-wizard-key-back",
-                    "Back",
-                    move |_, cx| {
-                        back.update(cx, |s, cx| {
-                            s.qt_setup.go_to(WizardStep::Provider);
-                            cx.notify();
-                        });
-                    },
-                ))
-                .child(primary_button_win(
-                    "qt-wizard-key-next",
-                    label,
-                    move |_, cx| {
-                        next.update(cx, |s, cx| {
-                            s.qt_setup.go_to(WizardStep::Connect);
-                            cx.notify();
-                        });
-                    },
-                ))
-                .into_any_element()
-        }
-        WizardStep::Connect if setup.connected => {
-            let adv = state.clone();
-            let done = state.clone();
-            let try_now = state.clone();
-            h_flex()
-                .gap(px(8.))
-                .child(ghost_button_win(
-                    "qt-setup-advanced",
-                    if setup.advanced {
-                        "Hide advanced"
+        WizardStep::Ai => match setup.ai_step {
+            AiStep::Provider => {
+                // The rows themselves move the walk on. Only the custom form has
+                // something to submit, and only once it has a URL.
+                if setup.provider == Some(providers::CUSTOM.id) {
+                    let ready = !state
+                        .read(cx)
+                        .quick_translate
+                        .api_base_url
+                        .trim()
+                        .is_empty();
+                    if ready {
+                        let next = state.clone();
+                        h_flex()
+                            .child(primary_button_win(
+                                "qt-wizard-custom-next",
+                                next_label,
+                                move |window, cx| advance_or_close(&next, window, cx),
+                            ))
+                            .into_any_element()
                     } else {
-                        "Advanced"
-                    },
-                    move |_, cx| {
-                        adv.update(cx, |s, cx| {
-                            s.qt_setup.advanced = !s.qt_setup.advanced;
-                            cx.notify();
-                        });
-                    },
-                ))
-                .child(ghost_button_win(
-                    "qt-setup-done",
-                    "Done",
-                    move |window, cx| finish_setup(done.clone(), window, cx),
-                ))
-                .child(primary_button_win(
-                    "qt-setup-try",
-                    "Try it now",
-                    move |window, cx| finish_setup(try_now.clone(), window, cx),
-                ))
-                .into_any_element()
-        }
-        WizardStep::Connect => {
-            let back = state.clone();
-            let test = state.clone();
-            h_flex()
-                .gap(px(8.))
-                .child(ghost_button_win(
-                    "qt-wizard-connect-back",
-                    "Back",
-                    move |_, cx| {
-                        back.update(cx, |s, cx| {
-                            s.qt_setup.go_to(WizardStep::Key);
-                            cx.notify();
-                        });
-                    },
-                ))
-                .child(primary_button_win(
-                    "qt-wizard-test",
-                    "Test & save",
-                    move |_, cx| {
-                        crate::components::quick_translate_panel::run_translation_test(
-                            test.clone(),
-                            cx,
-                        );
-                    },
-                ))
-                .into_any_element()
-        }
+                        h_flex()
+                            .child(
+                                div()
+                                    .px(px(12.))
+                                    .py(px(5.))
+                                    .rounded(px(6.))
+                                    .text_size(px(13.))
+                                    .text_color(colors::text_secondary())
+                                    .border_1()
+                                    .border_color(colors::border())
+                                    .opacity(0.5)
+                                    .child(SharedString::from("Next")),
+                            )
+                            .into_any_element()
+                    }
+                } else {
+                    h_flex().into_any_element()
+                }
+            }
+            AiStep::Key => {
+                let back = state.clone();
+                let next = state.clone();
+                let provider = setup.provider.and_then(preset);
+                let label = if provider.is_some_and(|p| p.keyed()) {
+                    "I have a key"
+                } else {
+                    "It's running — test it"
+                };
+                h_flex()
+                    .gap(px(8.))
+                    .child(ghost_button_win(
+                        "qt-wizard-key-back",
+                        "Back",
+                        move |_, cx| {
+                            back.update(cx, |s, cx| {
+                                s.qt_setup.go_to_ai(AiStep::Provider);
+                                cx.notify();
+                            });
+                        },
+                    ))
+                    .child(primary_button_win(
+                        "qt-wizard-key-next",
+                        label,
+                        move |_, cx| {
+                            next.update(cx, |s, cx| {
+                                s.qt_setup.go_to_ai(AiStep::Connect);
+                                cx.notify();
+                            });
+                        },
+                    ))
+                    .into_any_element()
+            }
+            AiStep::Connect if setup.connected => {
+                let adv = state.clone();
+                let done = state.clone();
+                let try_now = state.clone();
+                h_flex()
+                    .gap(px(8.))
+                    .child(ghost_button_win(
+                        "qt-setup-advanced",
+                        if setup.advanced {
+                            "Hide advanced"
+                        } else {
+                            "Advanced"
+                        },
+                        move |_, cx| {
+                            adv.update(cx, |s, cx| {
+                                s.qt_setup.advanced = !s.qt_setup.advanced;
+                                cx.notify();
+                            });
+                        },
+                    ))
+                    .child(ghost_button_win(
+                        "qt-setup-done",
+                        "Done",
+                        move |window, cx| finish_setup(done.clone(), window, cx),
+                    ))
+                    .child(primary_button_win(
+                        "qt-setup-try",
+                        "Try it now",
+                        move |window, cx| finish_setup(try_now.clone(), window, cx),
+                    ))
+                    .into_any_element()
+            }
+            AiStep::Connect => {
+                let back = state.clone();
+                let test = state.clone();
+                let running = matches!(state.read(cx).qt_translation_test, QtKeyTest::Running);
+                h_flex()
+                    .gap(px(8.))
+                    .child(ghost_button_win(
+                        "qt-wizard-connect-back",
+                        "Back",
+                        move |_, cx| {
+                            back.update(cx, |s, cx| {
+                                s.stop_sample_clips();
+                                s.qt_setup.go_to_ai(AiStep::Key);
+                                cx.notify();
+                            });
+                        },
+                    ))
+                    .child(if running {
+                        // A test is already in flight: the button stays
+                        // visible but inert so a double click cannot send a
+                        // second request against the same key.
+                        primary_button_disabled("qt-wizard-test", "Testing…")
+                    } else {
+                        primary_button_win("qt-wizard-test", "Test & save", move |_, cx| {
+                            crate::components::quick_translate_panel::run_translation_test(
+                                test.clone(),
+                                cx,
+                            );
+                        })
+                    })
+                    .into_any_element()
+            }
+        },
     };
 
-    // The AI steps can be left for later: the banner keeps offering them.
+    // The AI step can be skipped as a whole: the banner keeps offering it.
     // Privacy is not skippable, and the dictionary step already advances
-    // without requiring a file, so neither needs this.
-    let skip = matches!(
-        setup.current(),
-        WizardStep::Provider | WizardStep::Key | WizardStep::Connect
-    );
+    // without requiring a file.
+    let skip = current == WizardStep::Ai;
 
+    // Positions never change between steps: Skip (when there is one) is the
+    // leftmost button, the primary action stays at the far right. Clicking
+    // "Next" twice therefore never lands on Skip.
     let mut bar = h_flex()
         .w_full()
         .items_center()
@@ -1507,64 +1782,166 @@ fn action_bar(state: &Entity<DictState>, cx: &mut gpui::App) -> gpui::AnyElement
         .px(px(16.))
         .py(px(12.))
         .border_t_1()
-        .border_color(colors::border())
-        .child(actions);
+        .border_color(colors::border());
 
     if skip {
+        let skip_state = state.clone();
         bar = bar.child(ghost_button_win(
             "qt-wizard-skip",
             "Skip for now",
-            move |window, cx| window.close_dialog(cx),
+            move |window, cx| {
+                skip_state.update(cx, |s, cx| {
+                    s.stop_sample_clips();
+                    cx.notify();
+                });
+                window.close_dialog(cx);
+            },
         ));
     }
 
-    bar.into_any_element()
+    bar.child(actions).into_any_element()
 }
 
-/// Continue on a step that is also the last one closes the walk.
+/// Move one screen forward; on the last screen close the walk.
 fn advance_or_close(state: &Entity<DictState>, window: &mut Window, cx: &mut gpui::App) {
-    let last = state.update(cx, |s, cx| {
-        let last = s.qt_setup.cursor + 1 >= s.qt_setup.steps.len();
-        if !last {
-            s.qt_setup.advance();
+    let done = state.update(cx, |s, cx| {
+        let moved = s.qt_setup.advance();
+        if moved {
             cx.notify();
         }
-        last
+        !moved
     });
-    if last {
+    if done {
         window.close_dialog(cx);
     }
 }
 
-/// The mockup's round sample button: a 24px circle with ▶.
+/// The round sample button on each voice row.
+///
+/// It runs through the popup's `PlaybackController` pipeline, so the same
+/// states apply: a spinning loader while synthesizing (clicks ignored), a
+/// pause icon while playing, play to resume, and undo-2 to replay without a
+/// second request. Icons are Lucide SVGs — a "▶" text glyph was invisible in
+/// the runtime UI font.
 fn play_sample_button(
+    state: &Entity<DictState>,
     id: &'static str,
     lang: &'static str,
     sample: String,
     tts: mdict_rs::settings::TtsSettings,
+    snapshot: crate::playback::PlaybackSnapshot,
 ) -> gpui::AnyElement {
-    v_flex()
+    use crate::components::translate_popup::playback::{clip_stale, spawn_speak_on};
+    use crate::playback::PlaybackState;
+
+    let is_en = lang == "en";
+    // A clip synthesized for another text/voice is stale: the button must
+    // mean "synthesize new", never pause or replay the wrong audio.
+    let stale = clip_stale(&snapshot, &sample, &tts);
+    let (icon, loading) = if stale {
+        ("icons/play.svg", false)
+    } else {
+        match snapshot.0 {
+            PlaybackState::Idle | PlaybackState::Error(_) => ("icons/play.svg", false),
+            PlaybackState::Loading => ("", true),
+            PlaybackState::Playing { .. } => ("icons/pause.svg", false),
+            PlaybackState::Paused { .. } => ("icons/play.svg", false),
+            PlaybackState::Ended { .. } => ("icons/undo-2.svg", false),
+        }
+    };
+
+    let mut btn = v_flex()
         .id(id)
         .size(px(24.))
+        .items_center()
         .justify_center()
         .rounded(px(12.))
         .border_1()
-        .border_color(colors::border())
+        .border_color(colors::border());
+    if loading {
+        // Still synthesizing: a spinning loader replaces the icon and the
+        // button is inert (no handler) so a second click cannot start a
+        // duplicate request.
+        btn = btn.opacity(0.75).cursor_default().child(
+            gpui_component::spinner::Spinner::new()
+                .with_size(px(12.))
+                .color(colors::primary()),
+        );
+        return btn.into_any_element();
+    }
+    btn = btn.child(
+        gpui::svg()
+            .path(icon)
+            .size(px(12.))
+            .text_color(colors::primary()),
+    );
+
+    btn.hover(|s| s.bg(colors::hover()))
         .cursor_pointer()
-        .hover(|s| s.bg(colors::hover()))
-        .child(
-            div()
-                .w_full()
-                .text_align(gpui::TextAlign::Center)
-                .line_height(px(12.))
-                .text_size(px(10.))
-                .text_color(colors::primary())
-                .child(SharedString::from("▶")),
-        )
-        .on_click(move |_, _, _cx| {
-            crate::tts::speak(&sample, Some(lang), Some(&tts));
+        .on_click({
+            let state = state.clone();
+            let sample = sample.clone();
+            let tts = tts.clone();
+            let lang = lang.to_string();
+            move |_, _, cx| {
+                let controller = sample_controller(is_en);
+                let snapshot = controller.0(state.read(cx)).snapshot();
+                if clip_stale(&snapshot, &sample, &tts) {
+                    spawn_speak_on(
+                        state.clone(),
+                        controller.0,
+                        controller.1,
+                        sample.clone(),
+                        Some(lang.clone()),
+                        tts.clone(),
+                        cx,
+                    );
+                    return;
+                }
+                match snapshot.0 {
+                    PlaybackState::Loading => {}
+                    PlaybackState::Idle | PlaybackState::Error(_) => spawn_speak_on(
+                        state.clone(),
+                        controller.0,
+                        controller.1,
+                        sample.clone(),
+                        Some(lang.clone()),
+                        tts.clone(),
+                        cx,
+                    ),
+                    PlaybackState::Playing { .. }
+                    | PlaybackState::Paused { .. }
+                    | PlaybackState::Ended { .. } => {
+                        state.update(cx, |s, cx| {
+                            controller.1(s).toggle_pause();
+                            cx.notify();
+                        });
+                    }
+                }
+            }
         })
         .into_any_element()
+}
+
+/// The controller pair for a wizard voice sample, in the shape
+/// [`spawn_speak_on`] expects.
+type SampleController = (
+    for<'a> fn(&'a DictState) -> &'a crate::playback::PlaybackController,
+    for<'a> fn(&'a mut DictState) -> &'a mut crate::playback::PlaybackController,
+);
+
+fn sample_controller(is_en: bool) -> SampleController {
+    if is_en {
+        (
+            |s: &DictState| &s.playback_sample_en,
+            |s: &mut DictState| &mut s.playback_sample_en,
+        )
+    } else {
+        (
+            |s: &DictState| &s.playback_sample_fa,
+            |s: &mut DictState| &mut s.playback_sample_fa,
+        )
+    }
 }
 
 fn primary_button_win(
@@ -1585,6 +1962,24 @@ fn primary_button_win(
         .hover(|s| s.opacity(0.9))
         .child(label.into())
         .on_click(move |_, window, cx| on_click(window, cx))
+        .into_any_element()
+}
+
+/// The primary button in its in-flight state: same footprint and colors,
+/// but inert (no click handler, default cursor) and dimmed.
+fn primary_button_disabled(id: &'static str, label: impl Into<SharedString>) -> gpui::AnyElement {
+    div()
+        .id(id)
+        .cursor_default()
+        .px(px(12.))
+        .py(px(5.))
+        .rounded(px(6.))
+        .text_size(px(13.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(colors::bg())
+        .bg(colors::primary())
+        .opacity(0.55)
+        .child(label.into())
         .into_any_element()
 }
 

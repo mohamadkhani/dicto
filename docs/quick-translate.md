@@ -396,18 +396,27 @@ Options panel shares the same cache and skips a fetch the tab already made.
 The guided setup (`gpui/src/components/setup/`) is one modal for all
 first-run work. `pending_steps` builds the walk from the saved settings and
 leaves out anything already done: the privacy choice disappears once decided,
-the dictionaries step once a dictionary exists, and the three AI steps once a
-provider answers. The list is snapshotted when the modal opens, so finishing a
-step cannot shrink the walk under the cursor.
+the dictionaries step once a dictionary exists, and the AI step once a
+provider answers. The walk has three top-level steps — Privacy, Dictionaries,
+AI setup — and the AI step is itself three sub-steps (Provider → Key →
+Connect), shown as a second, smaller row under the main stepper. When AI is
+the only pending step the top row is hidden and the sub-steps are the whole
+progress display. The list is snapshotted when the modal opens, so finishing a
+step cannot shrink the walk under the cursor. The AI step as a whole has
+"Skip for now" at the left of the action bar; the primary action stays at the
+far right on every step, so a double click never lands on Skip.
 
 The modal opens automatically on launch while something is pending, replacing
 the old consent prompt and "get dictionaries" dialog. "Set up with a preset"
 in the tab header opens it later; with nothing pending it starts at the
 provider list, because changing providers is what that entry is for.
 
-`src/settings/providers.rs` describes three services (OpenRouter, GitHub
-Models, a local Ollama/LM Studio server) with the endpoint, the key page, the
-starting model, and whether the service can speak. Which row appears first is
+`src/settings/providers.rs` describes two services (OpenRouter and a local
+Ollama/LM Studio server) with the endpoint, the key page, the starting
+model, and whether the service can speak. GitHub Models was removed after
+GitHub retired the service; its host now answers `200 OK` to every request,
+and `migrate` moves a stored `models.github.ai` endpoint to OpenRouter's
+free tier. Which row appears first is
 decided by `dicto_translate::reach::probe_all`, one unauthenticated
 `GET /models` per service with a short timeout, run off the UI thread. A row
 that answers is labelled "reachable"; a 403/451 is "blocked on your network";
@@ -416,7 +425,7 @@ authorization answer (401/402/429) still proves the network path works.
 
 A custom endpoint is a first-class row in the same list, with the same name +
 tagline shape as the presets. Selecting it swaps the list for a Base URL field,
-and Continue is inert until the field has a value. The key and connect steps then run exactly as for a preset, with the
+and Next is inert until the field has a value. The key and connect steps then run exactly as for a preset, with the
 provider named "Your own service" and no key page to link to.
 
 There is no network switch to interpret: the probe decides the order on its
@@ -429,7 +438,20 @@ the key field; the endpoint, model, and voice stay out of sight until the
 first Test passes. Test sends one short sentence, records the `/key` credit
 answer when the provider has one, saves on success, and moves to the connected
 view: model picker, AI voice (offered on/off with its own `Free only | All`
-filter), and Advanced for the base URL.
+filter), and Advanced for the base URL. While Test is in flight the
+"Test & save" button reads "Testing…", shows a spinner and ignores clicks,
+so a double click cannot send a second request; the settings tab's Test and
+Refresh buttons do the same.
+
+Each AI voice sample has a round play button. It drives its own
+`PlaybackController` on `DictState` (`playback_sample_en` /
+`playback_sample_fa`), not the popup's two slots, so playing a sample never
+interrupts popup audio. The button mirrors the popup's states: a spinner
+while synthesizing (clicks ignored), pause while playing, play to resume,
+and undo-2 to replay without a second request. The main window's 100 ms poll
+loop (`spawn_trigger_poll_loop`) calls `poll_sample_clips` and repaints while
+a sample is loading or playing; closing the dialog, clicking a finished
+step, or going Back stops the samples (`stop_sample_clips`).
 
 The four failure states are separated because their next actions differ:
 rejected key (401) → copy the key again; blocked network (403/451) → pick a
@@ -507,7 +529,7 @@ Both are no-ops under `NullTelemetry` when the user has not opted in. See
 | [gpui/src/components/setup/](../gpui/src/components/setup/) | Guided setup card: steps, network-aware ordering, failure states. |
 | [src/settings/providers.rs](../src/settings/providers.rs) | Provider presets (endpoint, key page, starting model, speech). |
 | [translate/src/reach.rs](../translate/src/reach.rs) | Reachability probe + status classification. |
-| [gpui/src/state.rs](../gpui/src/state.rs) | `DictState`: holds the engine + the two playback controllers + `qt_popup_window`. |
+| [gpui/src/state.rs](../gpui/src/state.rs) | `DictState`: holds the engine + the playback controllers (popup slots and wizard samples) + `qt_popup_window`. |
 | [src/settings/mod.rs](../src/settings/mod.rs) | `QuickTranslateSettings` + `TtsSettings`. |
 
 ---

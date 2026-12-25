@@ -5,14 +5,16 @@
 
 use mdict_rs::settings::providers::{self, PRESETS, ProviderPreset};
 
-/// One step of the guided card.
+/// One top-level step of the guided card.
+///
+/// AI setup is one step here; its three sub-steps live in [`AiStep`], so the
+/// progress row shows three jobs (privacy, dictionaries, AI) instead of five
+/// equal circles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WizardStep {
     Privacy,
     Dictionaries,
-    Provider,
-    Key,
-    Connect,
+    Ai,
 }
 
 impl WizardStep {
@@ -20,9 +22,34 @@ impl WizardStep {
         match self {
             WizardStep::Privacy => "Privacy",
             WizardStep::Dictionaries => "Dictionaries",
-            WizardStep::Provider => "AI provider",
-            WizardStep::Key => "AI key",
-            WizardStep::Connect => "AI connect",
+            WizardStep::Ai => "AI setup",
+        }
+    }
+}
+
+/// The sub-steps inside the AI step, in order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AiStep {
+    #[default]
+    Provider,
+    Key,
+    Connect,
+}
+
+impl AiStep {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            AiStep::Provider => "Provider",
+            AiStep::Key => "Key",
+            AiStep::Connect => "Connect",
+        }
+    }
+
+    pub fn next(self) -> Option<Self> {
+        match self {
+            AiStep::Provider => Some(AiStep::Key),
+            AiStep::Key => Some(AiStep::Connect),
+            AiStep::Connect => None,
         }
     }
 }
@@ -37,7 +64,9 @@ impl WizardStep {
 pub struct SetupState {
     pub steps: Vec<WizardStep>,
     pub cursor: usize,
-    /// Preset id (`openrouter`, `github`, …), not a display name.
+    /// Sub-step within [`WizardStep::Ai`]; ignored on other steps.
+    pub ai_step: AiStep,
+    /// Preset id (`openrouter`, `local`, `custom`), not a display name.
     pub provider: Option<&'static str>,
     /// Probe result per preset id. `None` means "still checking".
     pub reach: Vec<(&'static str, Option<dicto_translate::reach::Reach>)>,
@@ -73,10 +102,8 @@ impl SetupState {
 
     fn build(settings: &mdict_rs::settings::Settings, full: bool) -> Self {
         let pending = pending_steps(settings);
-        let steps = if full {
+        let steps = if full || pending.is_empty() {
             all_steps()
-        } else if pending.is_empty() {
-            ai_steps()
         } else {
             pending.clone()
         };
@@ -92,7 +119,7 @@ impl SetupState {
         let start = if full {
             WizardStep::Privacy
         } else {
-            pending.first().copied().unwrap_or(WizardStep::Provider)
+            pending.first().copied().unwrap_or(WizardStep::Ai)
         };
         setup.go_to(start);
 
@@ -100,22 +127,17 @@ impl SetupState {
         // asking for the provider again. A URL that matches no built-in
         // preset is the custom endpoint, not an unknown state.
         let base = settings.quick_translate.api_base_url.trim();
-        if matches!(
-            start,
-            WizardStep::Provider | WizardStep::Key | WizardStep::Connect
-        ) && !settings.quick_translate.is_ready()
-            && !base.is_empty()
-        {
+        if start == WizardStep::Ai && !settings.quick_translate.is_ready() && !base.is_empty() {
             setup.provider = Some(
                 providers::detect(base)
                     .map(|p| p.id)
                     .unwrap_or(providers::CUSTOM.id),
             );
-            if settings.quick_translate.api_key.is_empty() {
-                setup.go_to(WizardStep::Key);
+            setup.ai_step = if settings.quick_translate.api_key.is_empty() {
+                AiStep::Key
             } else {
-                setup.go_to(WizardStep::Connect);
-            }
+                AiStep::Connect
+            };
         }
         setup
     }
@@ -124,27 +146,48 @@ impl SetupState {
         self.steps
             .get(self.cursor)
             .copied()
-            .unwrap_or(WizardStep::Provider)
+            .unwrap_or(WizardStep::Ai)
     }
 
     pub fn has_ai(&self) -> bool {
-        self.steps.iter().any(|step| {
-            matches!(
-                step,
-                WizardStep::Provider | WizardStep::Key | WizardStep::Connect
-            )
-        })
+        self.steps.contains(&WizardStep::Ai)
     }
 
-    pub fn advance(&mut self) {
+    /// True on the very last screen of the walk, where the primary action
+    /// finishes instead of moving on.
+    pub fn at_end(&self) -> bool {
+        let last_step = self.cursor + 1 >= self.steps.len();
+        last_step && (self.current() != WizardStep::Ai || self.ai_step.next().is_none())
+    }
+
+    /// Move one screen forward. Returns false when there is nothing after
+    /// this screen — the caller treats that as "finish".
+    pub fn advance(&mut self) -> bool {
+        if self.current() == WizardStep::Ai
+            && let Some(next) = self.ai_step.next()
+        {
+            self.ai_step = next;
+            return true;
+        }
         if self.cursor + 1 < self.steps.len() {
             self.cursor += 1;
+            self.ai_step = AiStep::Provider;
+            true
+        } else {
+            false
         }
     }
 
     pub fn go_to(&mut self, step: WizardStep) {
         if let Some(ix) = self.steps.iter().position(|s| *s == step) {
             self.cursor = ix;
+            self.ai_step = AiStep::Provider;
+        }
+    }
+
+    pub fn go_to_ai(&mut self, step: AiStep) {
+        if self.current() == WizardStep::Ai {
+            self.ai_step = step;
         }
     }
 }
@@ -154,15 +197,8 @@ pub fn all_steps() -> Vec<WizardStep> {
     vec![
         WizardStep::Privacy,
         WizardStep::Dictionaries,
-        WizardStep::Provider,
-        WizardStep::Key,
-        WizardStep::Connect,
+        WizardStep::Ai,
     ]
-}
-
-/// The three AI steps, for the fallback walk when only the provider matters.
-fn ai_steps() -> Vec<WizardStep> {
-    vec![WizardStep::Provider, WizardStep::Key, WizardStep::Connect]
 }
 
 /// First-run work that is still unfinished, in the order it is asked for.
@@ -178,7 +214,7 @@ pub fn pending_steps(settings: &mdict_rs::settings::Settings) -> Vec<WizardStep>
         steps.push(WizardStep::Dictionaries);
     }
     if !settings.quick_translate.is_ready() {
-        steps.extend([WizardStep::Provider, WizardStep::Key, WizardStep::Connect]);
+        steps.push(WizardStep::Ai);
     }
     steps
 }
@@ -223,11 +259,23 @@ pub enum FailureKind {
     RateLimited,
     /// 402, or "insufficient credit" — top up.
     NoCredit,
+    /// 402 from OpenRouter's cost check: the key can pay, but not for the
+    /// model's full reservation. Picking a cheaper model fixes it; topping
+    /// up is the wrong advice.
+    BudgetTooSmall,
     /// Something else: show the provider's own words.
     Other,
 }
 
-/// Read the provider's error text as one of the four situations the card
+/// OpenRouter's 402 for "the key's balance is lower than the cost of the
+/// model's full token reservation" — the key has money, just not enough for
+/// this model's maximum. It says "can only afford N tokens".
+fn is_budget_too_small(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("can only afford") || lower.contains("max_tokens")
+}
+
+/// Read the provider's error text as one of the situations the card
 /// knows how to answer.
 ///
 /// The status code is the reliable signal, and the API errors carry it in
@@ -244,6 +292,7 @@ pub fn classify(message: &str) -> FailureKind {
         }
         return match code {
             401 => FailureKind::KeyRejected,
+            402 if is_budget_too_small(message) => FailureKind::BudgetTooSmall,
             402 => FailureKind::NoCredit,
             403 | 451 => FailureKind::Blocked,
             429 => FailureKind::RateLimited,
@@ -295,6 +344,11 @@ pub fn failure_copy(kind: FailureKind) -> (&'static str, &'static str) {
             "The key cannot cover this request. Pick a free model, or top up at the \
              provider; your settings stay as they are.",
         ),
+        FailureKind::BudgetTooSmall => (
+            "This model costs more than your balance",
+            "Your key has credit, but not enough for this model's full budget. \
+             Pick a cheaper or free model and test again.",
+        ),
         FailureKind::Other => (
             "Could not connect",
             "Check the details below, then test again.",
@@ -317,22 +371,15 @@ mod tests {
 
     #[test]
     fn auto_mode_puts_reachable_services_first() {
-        let reach = reach(&[
-            ("openrouter", Reach::Blocked),
-            ("github", Reach::Reachable),
-            ("local", Reach::Unreachable),
-        ]);
-        assert_eq!(ids(&order(&reach)), vec!["github", "openrouter", "local"]);
+        let reach = reach(&[("openrouter", Reach::Blocked), ("local", Reach::Reachable)]);
+        assert_eq!(ids(&order(&reach)), vec!["local", "openrouter"]);
     }
 
     #[test]
     fn auto_mode_keeps_the_built_in_order_while_checking() {
         let checking: Vec<(&'static str, Option<Reach>)> =
             PRESETS.iter().map(|p| (p.id, None)).collect();
-        assert_eq!(
-            ids(&order(&checking)),
-            vec!["openrouter", "github", "local"]
-        );
+        assert_eq!(ids(&order(&checking)), vec!["openrouter", "local"]);
     }
 
     #[test]
@@ -355,6 +402,12 @@ mod tests {
             FailureKind::RateLimited
         );
         assert_eq!(classify("HTTP 402 Payment Required"), FailureKind::NoCredit);
+        // OpenRouter's cost check: the key has money, the model's reservation
+        // is too large for it. Topping up is the wrong advice here.
+        assert_eq!(
+            classify("HTTP 402: can only afford 1200 tokens, need 4096"),
+            FailureKind::BudgetTooSmall
+        );
         assert_eq!(
             classify("insufficient credit on this key"),
             FailureKind::NoCredit
@@ -369,6 +422,7 @@ mod tests {
             FailureKind::Blocked,
             FailureKind::RateLimited,
             FailureKind::NoCredit,
+            FailureKind::BudgetTooSmall,
         ] {
             let (title, next) = failure_copy(kind);
             assert!(!title.is_empty());
@@ -383,8 +437,75 @@ mod tests {
     }
 
     #[test]
+    fn the_explicit_assistant_opens_every_step_at_privacy() {
+        let mut settings = mdict_rs::settings::Settings::default();
+        settings.telemetry_consent = mdict_rs::settings::TelemetryConsent::OptedOut;
+        let setup = SetupState::open_all(&settings);
+        assert_eq!(setup.steps, all_steps());
+        assert_eq!(setup.current(), WizardStep::Privacy);
+    }
+
+    #[test]
+    fn pending_steps_asks_only_for_unfinished_work() {
+        let mut settings = mdict_rs::settings::Settings::default();
+        assert_eq!(pending_steps(&settings), all_steps());
+
+        settings.telemetry_consent = mdict_rs::settings::TelemetryConsent::OptedIn;
+        assert_eq!(
+            pending_steps(&settings),
+            vec![WizardStep::Dictionaries, WizardStep::Ai]
+        );
+
+        settings.dictionaries.push(mdict_rs::settings::DictEntry {
+            path: "dictionary.mdx".into(),
+            enabled: true,
+            short_name: String::new(),
+        });
+        // Privacy and dictionaries done, AI missing: only the AI step stays.
+        assert_eq!(pending_steps(&settings), vec![WizardStep::Ai]);
+
+        settings.quick_translate.api_base_url = "http://localhost:11434/v1".into();
+        assert!(pending_steps(&settings).is_empty());
+    }
+
+    #[test]
+    fn the_ai_step_walks_through_its_three_sub_steps() {
+        let settings = mdict_rs::settings::Settings::default();
+        let mut setup = SetupState::open(&settings);
+        setup.go_to(WizardStep::Ai);
+        assert_eq!(setup.ai_step, AiStep::Provider);
+        assert!(setup.advance());
+        assert_eq!(setup.ai_step, AiStep::Key);
+        assert!(setup.advance());
+        assert_eq!(setup.ai_step, AiStep::Connect);
+        assert!(!setup.at_end() || setup.cursor + 1 >= setup.steps.len());
+        // Nothing after Connect: advance says "finish" instead of sticking.
+        assert!(!setup.advance());
+        assert_eq!(setup.ai_step, AiStep::Connect);
+    }
+
+    #[test]
+    fn leaving_the_ai_step_resets_sub_steps_and_finishing_is_known() {
+        let settings = mdict_rs::settings::Settings::default();
+        let mut setup = SetupState::open_all(&settings);
+        assert_eq!(setup.current(), WizardStep::Privacy);
+        assert!(!setup.at_end());
+        setup.go_to(WizardStep::Dictionaries);
+        assert!(!setup.at_end());
+        setup.go_to(WizardStep::Ai);
+        assert!(!setup.at_end());
+        setup.go_to_ai(AiStep::Connect);
+        assert!(setup.at_end());
+
+        // Going back to Privacy and into AI again starts the sub-walk over.
+        setup.go_to(WizardStep::Privacy);
+        setup.go_to(WizardStep::Ai);
+        assert_eq!(setup.ai_step, AiStep::Provider);
+    }
+
+    #[test]
     fn an_interrupted_setup_resumes_on_the_key_step() {
-        // Privacy and dictionaries already handled: only the AI walk is left.
+        // Privacy and dictionaries already handled: only the AI step is left.
         let mut settings = mdict_rs::settings::Settings::default();
         settings.telemetry_consent = mdict_rs::settings::TelemetryConsent::OptedOut;
         settings.dictionaries = vec![mdict_rs::settings::DictEntry {
@@ -395,13 +516,15 @@ mod tests {
         settings.quick_translate.api_base_url = "https://openrouter.ai/api/v1".into();
 
         let setup = SetupState::open(&settings);
+        assert_eq!(setup.current(), WizardStep::Ai);
         assert_eq!(setup.provider, Some("openrouter"));
-        assert_eq!(setup.current(), WizardStep::Key);
+        assert_eq!(setup.ai_step, AiStep::Key);
 
         // A ready provider has no pending work; the assistant then opens the
         // provider list so the user can switch services.
         settings.quick_translate.api_key = "sk-1".into();
         let ready = SetupState::open(&settings);
-        assert_eq!(ready.current(), WizardStep::Provider);
+        assert_eq!(ready.current(), WizardStep::Ai);
+        assert_eq!(ready.ai_step, AiStep::Provider);
     }
 }

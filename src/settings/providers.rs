@@ -5,8 +5,8 @@
 //! start on, and whether it can also speak — so choosing a row fills the
 //! settings in one click and leaves only "paste your key" to the user.
 //!
-//! The list is deliberately small and global: OpenRouter, GitHub Models,
-//! and a local server. It is not a country list. Which rows appear
+//! The list is deliberately small and global: OpenRouter and a local
+//! server. It is not a country list. Which rows appear
 //! first is decided at runtime by [`crate::settings::free`]-style reachability
 //! probing in the UI, not by asking the user where they live.
 //!
@@ -166,27 +166,6 @@ pub const PRESETS: &[ProviderPreset] = &[
         local: false,
     },
     ProviderPreset {
-        id: "github",
-        name: "GitHub Models",
-        tagline: "A free daily quota with the GitHub account you have.",
-        base_url: "https://models.github.ai/inference",
-        key_url: Some("https://github.com/settings/tokens"),
-        models: &[],
-        key_label: "Open GitHub token settings",
-        key_hint: "Fine-grained token with Models: read",
-        steps: &[
-            "Create a fine-grained token with the Models: read permission.",
-            "Copy the token — it starts with github_pat_.",
-            "Paste it below.",
-        ],
-        signup_note: "No payment. Rate-limited per day.",
-        text_model: "openai/gpt-4.1-mini",
-        // GitHub Models serves text only; Speak keeps the system voice.
-        tts_model: "",
-        voice: "",
-        local: false,
-    },
-    ProviderPreset {
         id: "local",
         name: "On this computer",
         tagline: "Ollama or LM Studio. No account, nothing leaves the machine.",
@@ -275,16 +254,24 @@ pub fn apply(preset: &ProviderPreset, qt: &mut QuickTranslateSettings) {
         qt.tts.api_key.clear();
     }
 
+    let old_base = qt.api_base_url.clone();
     qt.api_base_url = preset.base_url.to_string();
     qt.model = preset.text_model.to_string();
     // A fresh provider starts on free models: a new key usually has no
     // credit, and a paid model would answer 402 before the user can relax.
     qt.free_only = true;
 
-    qt.tts.api_base_url = preset.base_url.to_string();
-    qt.tts.model = preset.tts_model.to_string();
-    qt.tts.voice = preset.voice.to_string();
-    qt.tts.enabled = preset.speaks();
+    // The voice endpoint follows the translation one only while it is still
+    // the untouched default; a voice endpoint set up on its own is kept.
+    let voice_follows = qt.tts.api_base_url.is_empty()
+        || old_base.trim().is_empty()
+        || normalize(&qt.tts.api_base_url) == normalize(&old_base);
+    if voice_follows {
+        qt.tts.api_base_url = preset.base_url.to_string();
+        qt.tts.model = preset.tts_model.to_string();
+        qt.tts.voice = preset.voice.to_string();
+        qt.tts.enabled = preset.speaks();
+    }
     qt.tts.free_only = true;
 }
 
@@ -352,7 +339,7 @@ mod tests {
         }
         for url in [
             "https://api.openrouter.ai/api/v1",
-            "https://models.github.ai/inference",
+            "https://api.openai.com/v1",
             "",
         ] {
             assert!(!is_local_url(url), "{url}");
@@ -394,6 +381,27 @@ mod tests {
     }
 
     #[test]
+    fn a_separate_voice_endpoint_survives_a_provider_switch() {
+        let mut qt = QuickTranslateSettings::default();
+        apply(
+            PRESETS.iter().find(|p| p.id == "openrouter").unwrap(),
+            &mut qt,
+        );
+        // Both sides moved to the new provider on a fresh install.
+        assert_eq!(qt.tts.api_base_url, free::OPENROUTER_BASE_URL);
+        assert!(qt.tts.enabled);
+
+        // The user points the voice at a different server of its own.
+        qt.tts.api_base_url = "https://voice.example/v1".to_string();
+        qt.tts.model = "my-voice".to_string();
+        apply(PRESETS.iter().find(|p| p.id == "local").unwrap(), &mut qt);
+        assert_eq!(qt.api_base_url, "http://localhost:11434/v1");
+        assert_eq!(qt.tts.api_base_url, "https://voice.example/v1");
+        assert_eq!(qt.tts.model, "my-voice");
+        assert!(qt.tts.enabled);
+    }
+
+    #[test]
     fn switching_provider_drops_a_key_issued_elsewhere() {
         let mut qt = settings_with_key();
         let p = detect(free::OPENROUTER_BASE_URL).unwrap();
@@ -416,12 +424,23 @@ mod tests {
     fn a_provider_without_voices_leaves_ai_speech_off() {
         let p = PRESETS
             .iter()
-            .find(|p| p.id == "github")
-            .expect("github preset");
+            .find(|p| p.id == "local")
+            .expect("local preset");
         assert!(!p.speaks());
         let mut qt = QuickTranslateSettings::default();
         apply(p, &mut qt);
         assert!(!qt.tts.enabled);
+    }
+
+    #[test]
+    fn the_retired_github_models_service_is_not_offered() {
+        // models.github.ai was retired and now answers 200 "OK" to every
+        // request, so no preset may point at it.
+        assert!(PRESETS.iter().all(|p| p.id != "github"));
+        assert_eq!(
+            detect("https://models.github.ai/inference").map(|p| p.id),
+            None
+        );
     }
 
     #[test]

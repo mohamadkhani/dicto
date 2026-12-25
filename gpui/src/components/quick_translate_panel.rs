@@ -322,9 +322,12 @@ fn action_status_row(
     ok_is_success: bool,
     on_click: impl Fn(&mut gpui::App) + 'static,
 ) -> gpui::AnyElement {
+    use gpui_component::Sizable as _;
+
     // `ok_is_success` separates "what you entered works" (green check, the
     // Test buttons) from "a list arrived in the background" (neutral
     // text), so green always means the user's own action succeeded.
+    let running = matches!(status, QtKeyTest::Running);
     let (label, msg, color) = match &status {
         QtKeyTest::Idle => (idle_label.to_string(), None, colors::text_secondary()),
         QtKeyTest::Running => (running_label.to_string(), None, colors::text_secondary()),
@@ -345,6 +348,35 @@ fn action_status_row(
         ),
     };
 
+    let mut button = div()
+        .id(SharedString::from(id))
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .h(px(crate::components::option_picker::CONTROL_H))
+        .px(px(10.))
+        .rounded(px(6.))
+        .line_height(px(16.))
+        .text_size(px(13.))
+        .text_color(colors::text())
+        .border_1()
+        .border_color(colors::border());
+    // While the request is in flight the button is inert: a second click
+    // would fire a duplicate request against the same key. A small spinner
+    // next to the label shows that work is happening.
+    if running {
+        button = button.opacity(0.55).cursor_default().child(
+            gpui_component::spinner::Spinner::new()
+                .with_size(px(12.))
+                .color(colors::text_secondary()),
+        );
+    } else {
+        button = button
+            .cursor_pointer()
+            .hover(|s| s.bg(colors::hover()))
+            .on_click(move |_, _, cx| on_click(cx));
+    }
+
     h_flex()
         .w_full()
         .items_center()
@@ -353,24 +385,7 @@ fn action_status_row(
         // Align with the content column of input_row / labeled_row
         // (120px label + 12px gap).
         .pl(px(132.))
-        .child(
-            div()
-                .id(SharedString::from(id))
-                .flex()
-                .items_center()
-                .h(px(crate::components::option_picker::CONTROL_H))
-                .cursor_pointer()
-                .px(px(10.))
-                .rounded(px(6.))
-                .line_height(px(16.))
-                .text_size(px(13.))
-                .text_color(colors::text())
-                .border_1()
-                .border_color(colors::border())
-                .hover(|s| s.bg(colors::hover()))
-                .child(SharedString::from(label))
-                .on_click(move |_, _, cx| on_click(cx)),
-        )
+        .child(button.child(SharedString::from(label)))
         // flex_1 + min_w(0): the message wraps inside the remaining width
         // instead of being clipped at the window edge.
         .children(msg.map(|m| {
@@ -491,10 +506,19 @@ fn run_models_load(state: Entity<DictState>, cx: &mut gpui::App) {
     let key = settings.api_key;
     let loaded_for = qt_catalog::load_key(&base, &key);
 
-    state.update(cx, |s, cx| {
-        s.qt_models_loaded_for = Some(loaded_for);
+    let already_running = state.update(cx, |s, cx| {
+        if matches!(s.qt_models_load, QtKeyTest::Running) {
+            return true;
+        }
         s.qt_models_load = QtKeyTest::Running;
         cx.notify();
+        false
+    });
+    if already_running {
+        return;
+    }
+    state.update(cx, |s, _| {
+        s.qt_models_loaded_for = Some(loaded_for);
     });
 
     cx.spawn(async move |cx: &mut AsyncApp| {
@@ -551,10 +575,19 @@ fn run_tts_models_load(state: Entity<DictState>, cx: &mut gpui::App) {
     let key = tts.api_key;
     let loaded_for = qt_catalog::load_key(&base, &key);
 
-    state.update(cx, |s, cx| {
-        s.qt_tts_models_loaded_for = Some(loaded_for);
+    let already_running = state.update(cx, |s, cx| {
+        if matches!(s.qt_tts_models_load, QtKeyTest::Running) {
+            return true;
+        }
         s.qt_tts_models_load = QtKeyTest::Running;
         cx.notify();
+        false
+    });
+    if already_running {
+        return;
+    }
+    state.update(cx, |s, _| {
+        s.qt_tts_models_loaded_for = Some(loaded_for);
     });
 
     cx.spawn(async move |cx: &mut AsyncApp| {
@@ -650,10 +683,17 @@ pub(crate) fn run_translation_test(state: Entity<DictState>, cx: &mut gpui::App)
         return;
     }
 
-    state.update(cx, |s, cx| {
+    let already_running = state.update(cx, |s, cx| {
+        if matches!(s.qt_translation_test, QtKeyTest::Running) {
+            return true;
+        }
         s.qt_translation_test = QtKeyTest::Running;
         cx.notify();
+        false
     });
+    if already_running {
+        return;
+    }
 
     cx.spawn(async move |cx: &mut AsyncApp| {
         let (probe_key, probe_base) = (settings.api_key.clone(), settings.api_base_url.clone());
@@ -746,10 +786,17 @@ fn run_tts_test(state: Entity<DictState>, cx: &mut gpui::App) {
         return;
     }
 
-    state.update(cx, |s, cx| {
+    let already_running = state.update(cx, |s, cx| {
+        if matches!(s.qt_tts_test, QtKeyTest::Running) {
+            return true;
+        }
         s.qt_tts_test = QtKeyTest::Running;
         cx.notify();
+        false
     });
+    if already_running {
+        return;
+    }
 
     cx.spawn(async move |cx: &mut AsyncApp| {
         // Same credit probe as the translation test. The TTS key may be a

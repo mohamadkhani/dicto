@@ -345,10 +345,49 @@ fn migrate(s: &mut Settings) {
             qt.api_base_url = "https://api.openai.com/v1".to_string();
         }
     }
+    // GitHub Models was retired in 2026 and its host now answers 200 "OK"
+    // to every request, so a settings file still pointing there can never
+    // work. Move it to OpenRouter's free tier; the old key belonged to
+    // GitHub and is cleared so the first Test explains what is missing
+    // instead of sending a GitHub token to OpenRouter.
+    if qt
+        .api_base_url
+        .trim()
+        .trim_end_matches('/')
+        .eq_ignore_ascii_case(RETIRED_GITHUB_MODELS)
+    {
+        // A key that was already pasted there may belong to OpenRouter (it
+        // starts with `sk-or-`); keep it. A GitHub token cannot work on the
+        // new endpoint, so it is dropped.
+        let keep_key = is_openrouter_key(&qt.api_key);
+        qt.api_base_url = free::OPENROUTER_BASE_URL.to_string();
+        if !keep_key {
+            qt.api_key.clear();
+        }
+        qt.model = free::FREE_TEXT_MODELS[0].to_string();
+        let voice = qt.tts.api_base_url.trim().trim_end_matches('/');
+        if voice.is_empty() || voice.eq_ignore_ascii_case(RETIRED_GITHUB_MODELS) {
+            let keep_voice_key = is_openrouter_key(&qt.tts.api_key);
+            qt.tts.api_base_url = free::OPENROUTER_BASE_URL.to_string();
+            if !keep_voice_key {
+                qt.tts.api_key.clear();
+            }
+            qt.tts.model = free::FREE_TTS_MODELS[0].to_string();
+        }
+    }
     let placeholder = qt.model.is_empty() || qt.model == "gpt-4o-mini";
     if placeholder && free::is_openrouter(&qt.api_base_url) {
         qt.model = free::default_text_model_for(&qt.api_base_url).to_string();
     }
+}
+
+/// The retired GitHub Models base URL that older settings files may hold.
+const RETIRED_GITHUB_MODELS: &str = "https://models.github.ai/inference";
+
+/// OpenRouter keys carry this prefix; anything else on the retired endpoint
+/// (a GitHub token) cannot be used there.
+fn is_openrouter_key(key: &str) -> bool {
+    key.trim_start().starts_with("sk-or-")
 }
 
 /// Reconcile a stored settings list with what's currently on disk:
@@ -560,4 +599,61 @@ pub fn enabled_mdd() -> Vec<String> {
         })
         .filter(|p| PathBuf::from(p).exists())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_retired_github_models_endpoint_moves_to_openrouter_free() {
+        let mut s = Settings::default();
+        s.quick_translate.api_base_url = "https://models.github.ai/inference".to_string();
+        s.quick_translate.api_key = "github_pat_old".to_string();
+        s.quick_translate.model = "openai/gpt-4.1-mini".to_string();
+        s.quick_translate.tts.api_base_url = "https://models.github.ai/inference".to_string();
+        s.quick_translate.tts.api_key = "github_pat_old".to_string();
+
+        migrate(&mut s);
+
+        assert_eq!(s.quick_translate.api_base_url, free::OPENROUTER_BASE_URL);
+        assert!(s.quick_translate.api_key.is_empty());
+        assert_eq!(s.quick_translate.model, free::FREE_TEXT_MODELS[0]);
+        assert_eq!(
+            s.quick_translate.tts.api_base_url,
+            free::OPENROUTER_BASE_URL
+        );
+        assert!(s.quick_translate.tts.api_key.is_empty());
+        assert_eq!(s.quick_translate.tts.model, free::FREE_TTS_MODELS[0]);
+    }
+
+    #[test]
+    fn a_github_endpoint_holding_an_openrouter_key_keeps_the_key() {
+        let mut s = Settings::default();
+        s.quick_translate.api_base_url = "https://models.github.ai/inference".to_string();
+        s.quick_translate.api_key = "sk-or-v1-abc".to_string();
+
+        migrate(&mut s);
+
+        assert_eq!(s.quick_translate.api_base_url, free::OPENROUTER_BASE_URL);
+        assert_eq!(s.quick_translate.api_key, "sk-or-v1-abc");
+        assert_eq!(s.quick_translate.model, free::FREE_TEXT_MODELS[0]);
+    }
+
+    #[test]
+    fn a_separate_voice_endpoint_is_left_alone_by_the_github_migration() {
+        let mut s = Settings::default();
+        s.quick_translate.api_base_url = "https://models.github.ai/inference".to_string();
+        s.quick_translate.tts.api_base_url = "https://voice.example/v1".to_string();
+        s.quick_translate.tts.api_key = "voice-key".to_string();
+
+        migrate(&mut s);
+
+        assert_eq!(s.quick_translate.api_base_url, free::OPENROUTER_BASE_URL);
+        assert_eq!(
+            s.quick_translate.tts.api_base_url,
+            "https://voice.example/v1"
+        );
+        assert_eq!(s.quick_translate.tts.api_key, "voice-key");
+    }
 }

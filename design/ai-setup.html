@@ -84,7 +84,6 @@
         <div class="frame-label mt-6">Provider facts</div>
         <ul class="m-0 pl-4 text-[12px] leading-relaxed text-muted space-y-1.5">
           <li>OpenRouter: free <code class="text-[11px]">:free</code> models; 20 requests a minute and 50 a day, shared by translation and voice. A one-time $10 top-up raises the day to 1000. The API answers 403 from Iranian IPs.</li>
-          <li>GitHub Models: 150 requests/day, text only; the system voice speaks.</li>
           <li>Ollama + Piper: offline, free, English and Persian voice packs.</li>
         </ul>
       </aside>
@@ -140,26 +139,6 @@ const PROVIDERS = {
     reach: 'ok',
     signupNote: 'Free models need no card. The day allows 50 free requests across translation and voice.',
   },
-  github: {
-    id: 'github',
-    name: 'GitHub Models',
-    tagline: 'Free daily quota with the GitHub account you already have.',
-    badges: [{ text: 'Free daily quota', tone: 'ok' }, { text: 'Text only', tone: 'muted' }],
-    keyed: true,
-    base: 'https://models.github.ai/inference',
-    keyUrl: 'https://github.com/settings/tokens',
-    keyLabel: 'Open GitHub token settings',
-    steps: [
-      'Create a fine-grained token with <b>Models: read</b> permission.',
-      'Copy the token — it starts with <code>github_pat_</code>.',
-      'Paste it below.',
-    ],
-    note: '150 requests per day. Speak falls back to the system voice.',
-    model: 'openai/gpt-4.1-mini',
-    voices: { en: null, fa: null },
-    reach: 'ok',
-    signupNote: 'No payment. Rate-limited per day.',
-  },
   local: {
     id: 'local',
     name: 'On this computer',
@@ -184,7 +163,7 @@ const PROVIDERS = {
   },
 };
 
-const ORDER = ['openrouter', 'github', 'local'];
+const ORDER = ['openrouter', 'local'];
 
 /* ----------------------------------------------------------------- state */
 const state = {

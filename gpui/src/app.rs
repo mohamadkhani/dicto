@@ -504,6 +504,17 @@ pub fn spawn_trigger_poll_loop(state: Entity<DictState>, cx: &mut gpui::App) {
                 .timer(Duration::from_millis(100))
                 .await;
 
+            // Advance the wizard voice samples and repaint while one is
+            // loading or playing (the transition to Ended is still observed
+            // inside that last busy tick). The sample buttons live in the
+            // main window's modal dialog, so this loop is their clock; the
+            // popup has its own tick for the popup's two slots.
+            cx.update_entity(&poll_state, |s, cx| {
+                if s.poll_sample_clips() {
+                    cx.notify();
+                }
+            });
+
             // Check the tray menu trigger flags
             let tray_translate =
                 crate::TRAY_TRANSLATE_TRIGGERED.swap(false, std::sync::atomic::Ordering::Acquire);

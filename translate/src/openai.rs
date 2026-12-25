@@ -313,9 +313,13 @@ struct ChatRequest<'a> {
     max_tokens: u32,
 }
 
-/// Output budget for one translation. Generous for a 10k-character input,
-/// small enough that a low-budget key can pay for it.
-const MAX_OUTPUT_TOKENS: u32 = 4096;
+/// Output budget for one translation: a floor that keeps OpenRouter's cost
+/// check small on short input, scaled up for long input. In the worst case
+/// (10k CJK chars -> ~10k tokens, tripled for a verbose model) it stays
+/// within a typical 16k-context model.
+fn max_output_tokens(input_chars: usize) -> u32 {
+    (input_chars as u32).saturating_mul(3).clamp(1024, 16_384)
+}
 
 #[derive(Serialize)]
 struct ChatMessage<'a> {
@@ -336,7 +340,6 @@ struct ChatResponse {
 #[derive(Deserialize)]
 struct Choice {
     message: ResponseMessage,
-    #[allow(dead_code)]
     #[serde(default)]
     finish_reason: Option<String>,
 }
@@ -380,8 +383,9 @@ impl Translator for OpenaiTranslator {
         if text.is_empty() {
             return Err(TranslateError::EmptyText);
         }
-        if text.len() > MAX_TEXT_LENGTH {
-            return Err(TranslateError::TextTooLong(text.len()));
+        let char_count = text.chars().count();
+        if char_count > MAX_TEXT_LENGTH {
+            return Err(TranslateError::TextTooLong(char_count));
         }
 
         let system = build_system_prompt(&request.target_lang, request.source_lang.as_deref());
@@ -389,7 +393,7 @@ impl Translator for OpenaiTranslator {
         let body = ChatRequest {
             model: &self.model,
             temperature: 0.3,
-            max_tokens: MAX_OUTPUT_TOKENS,
+            max_tokens: max_output_tokens(char_count),
             messages: vec![
                 ChatMessage {
                     role: "system",
@@ -433,29 +437,14 @@ impl Translator for OpenaiTranslator {
             )));
         }
 
-        let parsed: ChatResponse = response
-            .json()
-            .map_err(|e| TranslateError::Parse(format!("failed to parse OpenAI response: {e}")))?;
-
-        let translated_text = parsed
-            .choices
-            .into_iter()
-            .next()
-            .map(|c| c.message.content.trim().to_string())
-            .ok_or_else(|| TranslateError::Parse("no choices in response".to_string()))?;
-
-        if translated_text.is_empty() {
-            return Err(TranslateError::Parse(
-                "OpenAI response contained empty translation".to_string(),
-            ));
-        }
-
-        Ok(TranslationResult {
-            translated_text,
-            detected_lang: None,
-            model: parsed.model.unwrap_or_else(|| self.model.clone()),
-            provider: "openai_compatible".to_string(),
-        })
+        // Read the body as text first: some retired or misrouted endpoints
+        // answer `200 OK` with a plain-text body, and reqwest's JSON error
+        // ("error decoding response body") would hide what was actually
+        // received. A short snippet makes the cause visible to the user.
+        let body_text = response
+            .text()
+            .map_err(|e| TranslateError::Parse(format!("failed to read response: {e}")))?;
+        parse_chat_response(&body_text, &self.model)
     }
 
     fn is_configured(&self) -> bool {
@@ -466,6 +455,58 @@ impl Translator for OpenaiTranslator {
     fn provider_name(&self) -> &'static str {
         "openai_compatible"
     }
+}
+
+/// Turn a successful chat-completions body into a [`TranslationResult`].
+///
+/// Split from the HTTP call so the failure shapes stay testable: a plain
+/// `OK` body (a retired endpoint), a non-JSON body, a missing choice, and a
+/// length-cut answer all become distinct, readable errors.
+fn parse_chat_response(
+    body_text: &str,
+    default_model: &str,
+) -> Result<TranslationResult, TranslateError> {
+    // A retired or misrouted service can answer `200 OK` with a plain-text
+    // body; say what it said instead of a JSON decode error.
+    if body_text.trim().eq_ignore_ascii_case("ok") {
+        return Err(TranslateError::Api(
+            "the endpoint answered \"OK\" instead of a translation — it may be retired or the base URL is wrong"
+                .to_string(),
+        ));
+    }
+    let parsed: ChatResponse = serde_json::from_str(body_text).map_err(|e| {
+        TranslateError::Parse(format!(
+            "unexpected response from chat API (not JSON): {e}; body starts with: {}",
+            truncate(body_text, 120)
+        ))
+    })?;
+
+    let choice = parsed
+        .choices
+        .into_iter()
+        .next()
+        .ok_or_else(|| TranslateError::Parse("no choices in response".to_string()))?;
+    // A length stop means the answer is cut mid-sentence; showing it as
+    // a finished translation would silently lose the rest of the text.
+    if choice.finish_reason.as_deref() == Some("length") {
+        return Err(TranslateError::Api(
+            "answer cut off: the model hit the output limit for this text".to_string(),
+        ));
+    }
+    let translated_text = choice.message.content.trim().to_string();
+
+    if translated_text.is_empty() {
+        return Err(TranslateError::Parse(
+            "OpenAI response contained empty translation".to_string(),
+        ));
+    }
+
+    Ok(TranslationResult {
+        translated_text,
+        detected_lang: None,
+        model: parsed.model.unwrap_or_else(|| default_model.to_string()),
+        provider: "openai_compatible".to_string(),
+    })
 }
 
 /// Cut a string to `max` chars on a char boundary, with an ellipsis.
@@ -602,6 +643,56 @@ mod tests {
         let value: serde_json::Value = serde_json::from_str(body).unwrap();
         let object = value.get("data").cloned().unwrap_or(value);
         serde_json::from_value(object).unwrap()
+    }
+
+    #[test]
+    fn output_budget_scales_with_the_input_and_stays_bounded() {
+        assert_eq!(max_output_tokens(0), 1024);
+        assert_eq!(max_output_tokens(100), 1024);
+        assert_eq!(max_output_tokens(2000), 6000);
+        assert_eq!(max_output_tokens(10_000), 16_384);
+    }
+
+    #[test]
+    fn the_length_limit_counts_characters_not_bytes() {
+        let t = OpenaiTranslator::builder()
+            .api_key("test".into())
+            .base_url("http://localhost:11434/v1".into())
+            .build();
+        // Persian is 2 bytes per char: the limit must count characters,
+        // not bytes, or a 5k-char text would be rejected as "10k".
+        let err = t
+            .translate(TranslationRequest {
+                text: "س".repeat(MAX_TEXT_LENGTH + 1),
+                source_lang: None,
+                target_lang: "English".into(),
+            })
+            .unwrap_err();
+        assert!(matches!(err, TranslateError::TextTooLong(n) if n == MAX_TEXT_LENGTH + 1));
+    }
+
+    #[test]
+    fn a_plain_ok_body_names_the_retired_service() {
+        let err = parse_chat_response("OK\r\n", "m").unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("retired"), "{msg}");
+        assert!(msg.contains("OK"), "{msg}");
+    }
+
+    #[test]
+    fn a_non_json_body_shows_what_arrived() {
+        let err = parse_chat_response("<html>bad gateway</html>", "m").unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("not JSON"), "{msg}");
+        assert!(msg.contains("bad gateway"), "{msg}");
+    }
+
+    #[test]
+    fn a_length_cut_answer_is_an_error_not_a_translation() {
+        let body =
+            r#"{"choices":[{"message":{"content":"نصفه"},"finish_reason":"length"}],"model":"m"}"#;
+        let err = parse_chat_response(body, "m").unwrap_err();
+        assert!(err.to_string().contains("cut off"), "{err}");
     }
 
     #[test]
