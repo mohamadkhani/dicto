@@ -496,6 +496,10 @@ fn run_models_load(state: Entity<DictState>, cx: &mut gpui::App) {
     let base = settings.api_base_url.trim().to_string();
     if base.is_empty() {
         state.update(cx, |s, cx| {
+            // A request for an earlier endpoint is no longer the one this
+            // status describes.
+            s.qt_models_load_gen = s.qt_models_load_gen.wrapping_add(1);
+            s.qt_models_loading_for = None;
             s.qt_models_load = QtKeyTest::Err("API base URL is empty".into());
             cx.notify();
         });
@@ -506,20 +510,24 @@ fn run_models_load(state: Entity<DictState>, cx: &mut gpui::App) {
     let key = settings.api_key;
     let loaded_for = qt_catalog::load_key(&base, &key);
 
-    let already_running = state.update(cx, |s, cx| {
-        if matches!(s.qt_models_load, QtKeyTest::Running) {
-            return true;
+    let generation = state.update(cx, |s, cx| {
+        // A duplicate request for the target already in flight is ignored; a
+        // different target supersedes it (see `qt_catalog::start_load`).
+        let generation = qt_catalog::start_load(
+            &mut s.qt_models_load,
+            &mut s.qt_models_loading_for,
+            &mut s.qt_models_loaded_for,
+            &mut s.qt_models_load_gen,
+            loaded_for,
+        );
+        if generation.is_some() {
+            cx.notify();
         }
-        s.qt_models_load = QtKeyTest::Running;
-        cx.notify();
-        false
+        generation
     });
-    if already_running {
+    let Some(generation) = generation else {
         return;
-    }
-    state.update(cx, |s, _| {
-        s.qt_models_loaded_for = Some(loaded_for);
-    });
+    };
 
     cx.spawn(async move |cx: &mut AsyncApp| {
         let result = cx
@@ -532,14 +540,13 @@ fn run_models_load(state: Entity<DictState>, cx: &mut gpui::App) {
 
         cx.update(|cx| {
             cx.update_entity(&state, |s, cx| {
-                // Another load may have started for a different endpoint or
-                // key while this one was in flight; its result is the one
-                // that matches the settings.
-                if s.quick_translate.api_base_url.trim() != base || s.quick_translate.api_key != key
-                {
+                // A newer load (or an edit of the endpoint/key) moved the
+                // generation on: this response belongs to a target the user
+                // already left and must not touch the status or the list.
+                if !qt_catalog::response_is_current(s.qt_models_load_gen, generation) {
                     return;
                 }
-                s.qt_models_load = match result {
+                let outcome = match result {
                     Ok(models) if models.is_empty() => {
                         QtKeyTest::Err("Endpoint's model list is empty".into())
                     }
@@ -549,6 +556,11 @@ fn run_models_load(state: Entity<DictState>, cx: &mut gpui::App) {
                     }
                     Err(e) => QtKeyTest::Err(shorten(&e.to_string(), 96)),
                 };
+                qt_catalog::finish_load(
+                    &mut s.qt_models_load,
+                    &mut s.qt_models_loading_for,
+                    outcome,
+                );
                 cx.notify();
             });
         });
@@ -565,6 +577,8 @@ fn run_tts_models_load(state: Entity<DictState>, cx: &mut gpui::App) {
     let base = tts.api_base_url.trim().to_string();
     if base.is_empty() {
         state.update(cx, |s, cx| {
+            s.qt_tts_models_load_gen = s.qt_tts_models_load_gen.wrapping_add(1);
+            s.qt_tts_models_loading_for = None;
             s.qt_tts_models_load = QtKeyTest::Err("TTS base URL is empty".into());
             cx.notify();
         });
@@ -575,20 +589,24 @@ fn run_tts_models_load(state: Entity<DictState>, cx: &mut gpui::App) {
     let key = tts.api_key;
     let loaded_for = qt_catalog::load_key(&base, &key);
 
-    let already_running = state.update(cx, |s, cx| {
-        if matches!(s.qt_tts_models_load, QtKeyTest::Running) {
-            return true;
+    let generation = state.update(cx, |s, cx| {
+        // Same rule as `run_models_load`: ignore a duplicate for the target
+        // already in flight, supersede it when the target changed.
+        let generation = qt_catalog::start_load(
+            &mut s.qt_tts_models_load,
+            &mut s.qt_tts_models_loading_for,
+            &mut s.qt_tts_models_loaded_for,
+            &mut s.qt_tts_models_load_gen,
+            loaded_for,
+        );
+        if generation.is_some() {
+            cx.notify();
         }
-        s.qt_tts_models_load = QtKeyTest::Running;
-        cx.notify();
-        false
+        generation
     });
-    if already_running {
+    let Some(generation) = generation else {
         return;
-    }
-    state.update(cx, |s, _| {
-        s.qt_tts_models_loaded_for = Some(loaded_for);
-    });
+    };
 
     cx.spawn(async move |cx: &mut AsyncApp| {
         let result = cx
@@ -601,12 +619,10 @@ fn run_tts_models_load(state: Entity<DictState>, cx: &mut gpui::App) {
 
         cx.update(|cx| {
             cx.update_entity(&state, |s, cx| {
-                if s.quick_translate.tts.api_base_url.trim() != base
-                    || s.quick_translate.tts.api_key != key
-                {
+                if !qt_catalog::response_is_current(s.qt_tts_models_load_gen, generation) {
                     return;
                 }
-                s.qt_tts_models_load = match result {
+                let outcome = match result {
                     Ok(models) if models.is_empty() => {
                         // Some endpoints (OpenRouter) serve TTS models
                         // without listing them in /models — keep the
@@ -623,6 +639,11 @@ fn run_tts_models_load(state: Entity<DictState>, cx: &mut gpui::App) {
                     }
                     Err(e) => QtKeyTest::Err(shorten(&e.to_string(), 96)),
                 };
+                qt_catalog::finish_load(
+                    &mut s.qt_tts_models_load,
+                    &mut s.qt_tts_models_loading_for,
+                    outcome,
+                );
                 cx.notify();
             });
         });
@@ -653,7 +674,7 @@ fn free_model_after_probe(
 
 /// Same rule for the voice model: keep a free model, otherwise take the
 /// best free one the endpoint offers.
-fn free_tts_model_after_probe(
+pub(crate) fn free_tts_model_after_probe(
     current: &str,
     loaded: &[String],
     has_credit: bool,
@@ -663,6 +684,70 @@ fn free_tts_model_after_probe(
         return None;
     }
     free::pick_tts_model(true, false, loaded)
+}
+
+/// The model to switch to when a TTS picker's "Free only" switch is turned
+/// on and `current` is paid.
+///
+/// The endpoint's loaded TTS list is used when present. OpenRouter serves
+/// TTS models without listing them in `/models`, so with nothing loaded it
+/// falls back to the free OpenRouter preferences ([`free::FREE_TTS_MODELS`]);
+/// any other endpoint keeps its model rather than inventing an id.
+pub(crate) fn free_tts_model_for_filter(
+    base_url: &str,
+    current: &str,
+    loaded: &[String],
+) -> Option<String> {
+    use mdict_rs::settings::free;
+    if free::is_free(current) {
+        return None;
+    }
+    if loaded.is_empty() {
+        if free::is_openrouter(base_url) {
+            return free::FREE_TTS_MODELS.first().map(|id| (*id).to_string());
+        }
+        return None;
+    }
+    free_tts_model_after_probe(current, loaded, false)
+}
+
+/// Turn one TTS picker's "Free only" switch on or off, moving a paid
+/// selection to the best free voice model the endpoint offers.
+///
+/// Shared by the settings tab and the setup wizard so both behave the same:
+/// when the switch hides the selected paid model, the selection must follow
+/// the switch instead of staying hidden and still being used for playback.
+/// A model that publishes no voices has its stale voice cleared. Returns
+/// true when the selected model changed.
+pub(crate) fn apply_tts_free_filter(state: &mut DictState, want: bool) -> bool {
+    if state.quick_translate.tts.free_only == want {
+        return false;
+    }
+    state.quick_translate.tts.free_only = want;
+    state.qt_free_note_tts = None;
+    if !want {
+        return false;
+    }
+    let loaded: Vec<String> = state.qt_tts_models.iter().map(|m| m.id.clone()).collect();
+    let previous = state.quick_translate.tts.model.clone();
+    let Some(model) =
+        free_tts_model_for_filter(&state.quick_translate.tts.api_base_url, &previous, &loaded)
+    else {
+        return false;
+    };
+    let voiceless = state
+        .qt_tts_models
+        .iter()
+        .find(|m| m.id == model)
+        .map(|m| m.voices.is_empty())
+        .unwrap_or(false);
+    state.quick_translate.tts.model = model.clone();
+    if voiceless {
+        state.quick_translate.tts.voice = String::new();
+    }
+    state.reset_tts_test();
+    state.qt_free_note_tts = Some(format!("Switched from {previous} to {model} (free)"));
+    true
 }
 
 /// Send one short sample through the configured translation provider and
@@ -677,23 +762,28 @@ pub(crate) fn run_translation_test(state: Entity<DictState>, cx: &mut gpui::App)
         && !mdict_rs::settings::providers::is_local_url(&settings.api_base_url)
     {
         state.update(cx, |s, cx| {
+            s.reset_translation_test();
             s.qt_translation_test = QtKeyTest::Err("API key is empty".into());
             cx.notify();
         });
         return;
     }
 
-    let already_running = state.update(cx, |s, cx| {
+    // `Running` with the current generation means a test for exactly these
+    // settings is still in flight; any edit moved the generation on and put
+    // the status back to Idle, so a new test is allowed and owns the status.
+    let generation = state.update(cx, |s, cx| {
         if matches!(s.qt_translation_test, QtKeyTest::Running) {
-            return true;
+            return None;
         }
+        s.qt_translation_test_gen = s.qt_translation_test_gen.wrapping_add(1);
         s.qt_translation_test = QtKeyTest::Running;
         cx.notify();
-        false
+        Some(s.qt_translation_test_gen)
     });
-    if already_running {
+    let Some(generation) = generation else {
         return;
-    }
+    };
 
     cx.spawn(async move |cx: &mut AsyncApp| {
         let (probe_key, probe_base) = (settings.api_key.clone(), settings.api_base_url.clone());
@@ -727,6 +817,14 @@ pub(crate) fn run_translation_test(state: Entity<DictState>, cx: &mut gpui::App)
 
         cx.update(|cx| {
             cx.update_entity(&state, |s, cx| {
+                // The key, endpoint, or model was edited while the test was
+                // in flight (or a newer test started): this answer describes
+                // the old configuration and must not mark the new one as
+                // tested, flip `connected`, switch the model, or replace the
+                // credit info.
+                if s.qt_translation_test_gen != generation {
+                    return;
+                }
                 // A key without credit cannot use a paid model, so switch to
                 // the best free one before the user sees a 402.
                 let switched = key_info.as_ref().and_then(|info| {
@@ -739,6 +837,9 @@ pub(crate) fn run_translation_test(state: Entity<DictState>, cx: &mut gpui::App)
                 });
                 if let Some(model) = &switched {
                     s.quick_translate.model = model.clone();
+                    // A test that started before this switch must not
+                    // overwrite the result for the new model.
+                    s.qt_translation_test_gen = s.qt_translation_test_gen.wrapping_add(1);
                     s.save_settings(cx);
                     s.reload_translator(cx);
                 }
@@ -780,23 +881,25 @@ fn run_tts_test(state: Entity<DictState>, cx: &mut gpui::App) {
     let tts = state.read(cx).quick_translate.tts.clone();
     if tts.api_key.is_empty() {
         state.update(cx, |s, cx| {
+            s.reset_tts_test();
             s.qt_tts_test = QtKeyTest::Err("TTS API key is empty".into());
             cx.notify();
         });
         return;
     }
 
-    let already_running = state.update(cx, |s, cx| {
+    let generation = state.update(cx, |s, cx| {
         if matches!(s.qt_tts_test, QtKeyTest::Running) {
-            return true;
+            return None;
         }
+        s.qt_tts_test_gen = s.qt_tts_test_gen.wrapping_add(1);
         s.qt_tts_test = QtKeyTest::Running;
         cx.notify();
-        false
+        Some(s.qt_tts_test_gen)
     });
-    if already_running {
+    let Some(generation) = generation else {
         return;
-    }
+    };
 
     cx.spawn(async move |cx: &mut AsyncApp| {
         // Same credit probe as the translation test. The TTS key may be a
@@ -817,6 +920,11 @@ fn run_tts_test(state: Entity<DictState>, cx: &mut gpui::App) {
 
         cx.update(|cx| {
             cx.update_entity(&state, |s, cx| {
+                // Edited while in flight: drop the answer, same rule as the
+                // translation test.
+                if s.qt_tts_test_gen != generation {
+                    return;
+                }
                 let switched = key_info.as_ref().and_then(|info| {
                     let loaded: Vec<String> =
                         s.qt_tts_models.iter().map(|m| m.id.clone()).collect();
@@ -837,6 +945,9 @@ fn run_tts_test(state: Entity<DictState>, cx: &mut gpui::App) {
                     if voiceless {
                         s.quick_translate.tts.voice = String::new();
                     }
+                    // Same rule as the translation test: an older test's
+                    // answer must not overwrite the result for this model.
+                    s.qt_tts_test_gen = s.qt_tts_test_gen.wrapping_add(1);
                     s.save_settings(cx);
                     s.invalidate_tts_clips_for_settings(None, None);
                 }
@@ -932,7 +1043,12 @@ pub(crate) fn ensure_qt_inputs(
                 // did any note about a model it switched.
                 st.qt_key_info = None;
                 st.qt_free_note = None;
-                st.qt_translation_test = QtKeyTest::Idle;
+                // A test in flight for the old key must not land as the
+                // result for this one.
+                st.reset_translation_test();
+                // A load in flight for the old key (or one whose target this
+                // edit superseded) no longer owns the status.
+                st.invalidate_models_load();
                 st.save_settings(cx);
                 st.reload_translator(cx);
             });
@@ -959,7 +1075,8 @@ pub(crate) fn ensure_qt_inputs(
                 // and lists its own models.
                 st.qt_key_info = None;
                 st.qt_free_note = None;
-                st.qt_translation_test = QtKeyTest::Idle;
+                st.reset_translation_test();
+                st.invalidate_models_load();
                 st.save_settings(cx);
                 st.reload_translator(cx);
             });
@@ -972,6 +1089,7 @@ pub(crate) fn ensure_qt_inputs(
         move |v: String, cx: &mut gpui::App| {
             s.update(cx, |st, cx| {
                 st.quick_translate.model = v;
+                st.reset_translation_test();
                 st.save_settings(cx);
                 st.reload_translator(cx);
             });
@@ -999,7 +1117,8 @@ pub(crate) fn ensure_qt_inputs(
             s.update(cx, |st, cx| {
                 st.quick_translate.tts.api_key = v;
                 st.qt_free_note_tts = None;
-                st.qt_tts_test = QtKeyTest::Idle;
+                st.reset_tts_test();
+                st.invalidate_tts_models_load();
                 st.save_settings(cx);
             });
             schedule_models_autoload(&s, cx);
@@ -1014,7 +1133,8 @@ pub(crate) fn ensure_qt_inputs(
             s.update(cx, |st, cx| {
                 st.quick_translate.tts.api_base_url = v;
                 st.qt_free_note_tts = None;
-                st.qt_tts_test = QtKeyTest::Idle;
+                st.reset_tts_test();
+                st.invalidate_tts_models_load();
                 st.save_settings(cx);
             });
             schedule_models_autoload(&s, cx);
@@ -1078,7 +1198,6 @@ pub(crate) fn ensure_qt_inputs(
             st.qt_target_lang_input = Some(target_lang);
             st.qt_tts_api_key_input = Some(tts_api_key);
             st.qt_tts_base_url_input = Some(tts_base_url);
-            st.qt_inputs_seeded = true;
         });
         return;
     }
@@ -1357,7 +1476,7 @@ pub(crate) fn model_picker_row(
                         on_change_state.update(cx, |st, cx| {
                             st.quick_translate.model = id.to_string();
                             st.qt_free_note = None;
-                            st.qt_translation_test = QtKeyTest::Idle;
+                            st.reset_translation_test();
                             st.save_settings(cx);
                             st.reload_translator(cx);
                         });
@@ -1394,6 +1513,8 @@ pub(crate) fn model_picker_row(
                     false,
                 ) {
                     s.quick_translate.model = model.clone();
+                    // The test describes the model that was just replaced.
+                    s.reset_translation_test();
                     s.reload_translator(cx);
                     // Say so: the picker just changed the user's choice.
                     s.qt_free_note = Some(format!("Switched from {previous} to {model} (free)"));
@@ -1520,7 +1641,7 @@ pub(crate) fn tts_voice_picker_row(
                         on_change_state.update(cx, |st, cx| {
                             st.quick_translate.tts.voice = id.to_string();
                             // The checked clip used the old voice.
-                            st.qt_tts_test = QtKeyTest::Idle;
+                            st.reset_tts_test();
                             st.save_settings(cx);
                             st.invalidate_tts_clips_for_settings(None, None);
                         });
@@ -1594,7 +1715,7 @@ pub(crate) fn tts_model_picker_row(
                         on_change_state.update(cx, |st, cx| {
                             st.quick_translate.tts.model = id.to_string();
                             st.qt_free_note_tts = None;
-                            st.qt_tts_test = QtKeyTest::Idle;
+                            st.reset_tts_test();
                             // A model without a published voice list takes
                             // its default voice — drop the stale one.
                             let voiceless = st
@@ -1626,29 +1747,9 @@ pub(crate) fn tts_model_picker_row(
     let free_on = settings.tts.free_only;
     let filter = free_filter_segments("qt-free-tts", free_on, move |want, cx| {
         free_state.update(cx, |s, cx| {
-            if s.quick_translate.tts.free_only == want {
-                return;
-            }
-            s.quick_translate.tts.free_only = want;
-            s.qt_free_note_tts = None;
-            let models: Vec<String> = s.qt_tts_models.iter().map(|m| m.id.clone()).collect();
-            if want {
-                let previous = s.quick_translate.tts.model.clone();
-                if let Some(model) = free_tts_model_after_probe(&previous, &models, false) {
-                    let voiceless = s
-                        .qt_tts_models
-                        .iter()
-                        .find(|m| m.id == model)
-                        .map(|m| m.voices.is_empty())
-                        .unwrap_or(false);
-                    s.quick_translate.tts.model = model.clone();
-                    if voiceless {
-                        s.quick_translate.tts.voice = String::new();
-                    }
-                    s.invalidate_tts_clips_for_settings(None, None);
-                    s.qt_free_note_tts =
-                        Some(format!("Switched from {previous} to {model} (free)"));
-                }
+            let switched = apply_tts_free_filter(s, want);
+            if switched {
+                s.invalidate_tts_clips_for_settings(None, None);
             }
             s.save_settings(cx);
         });
@@ -1811,6 +1912,40 @@ mod tests {
         // No /models load yet and not OpenRouter: do not invent a model.
         assert_eq!(
             free_model_after_probe("https://api.openai.com/v1", "gpt-4o-mini", &[], false),
+            None
+        );
+    }
+
+    #[test]
+    fn turning_the_voice_free_filter_on_moves_a_paid_model() {
+        let openrouter = mdict_rs::settings::free::OPENROUTER_BASE_URL;
+        let loaded = ids(&["fish-audio/s2.1-pro", "fish-audio/s2.1-pro-free:free"]);
+        assert_eq!(
+            free_tts_model_for_filter(openrouter, "fish-audio/s2.1-pro", &loaded).as_deref(),
+            Some("fish-audio/s2.1-pro-free:free")
+        );
+        // Already free: nothing to move.
+        assert_eq!(
+            free_tts_model_for_filter(openrouter, "fish-audio/s2.1-pro-free:free", &loaded),
+            None
+        );
+        // OpenRouter serves TTS without listing it in /models: before any
+        // load, fall back to the free OpenRouter voice, not to the paid one.
+        assert_eq!(
+            free_tts_model_for_filter(openrouter, "gpt-4o-mini-tts", &[]).as_deref(),
+            Some(mdict_rs::settings::free::FREE_TTS_MODELS[0])
+        );
+        assert_eq!(
+            free_tts_model_for_filter("https://api.openai.com/v1", "gpt-4o-mini-tts", &[]),
+            None
+        );
+        // A non-OpenRouter endpoint with a loaded list only picks from it.
+        assert_eq!(
+            free_tts_model_for_filter(
+                "https://api.openai.com/v1",
+                "gpt-4o-mini-tts",
+                &ids(&["gpt-4o-mini-tts", "tts-1"])
+            ),
             None
         );
     }

@@ -170,9 +170,6 @@ pub struct DictState {
     /// TTS settings input fields (lazily created, same pattern as above).
     pub qt_tts_api_key_input: Option<gpui::Entity<gpui_component::input::InputState>>,
     pub qt_tts_base_url_input: Option<gpui::Entity<gpui_component::input::InputState>>,
-    /// True once we've seeded the input states from loaded settings, so we
-    /// don't clobber the user's in-progress edits on every re-render.
-    pub qt_inputs_seeded: bool,
 
     /// Handle to the currently-open Quick Translate popup window, if any.
     /// Kept so we can close it before opening a new one on a fresh trigger.
@@ -233,15 +230,30 @@ pub struct DictState {
     /// Live result of the [Test] button next to the translation API key
     /// field in the settings tab.
     pub qt_translation_test: QtKeyTest,
+    /// Bumped whenever the translation test's input changes or a new test
+    /// starts. A response carries the generation it was started under and is
+    /// dropped when it no longer matches, so a slow answer for an old key or
+    /// model can never mark the current one as tested.
+    pub qt_translation_test_gen: u64,
     /// Live result of the [Test] button next to the TTS API key field in
     /// the settings tab.
     pub qt_tts_test: QtKeyTest,
+    /// Generation counter for [`Self::qt_tts_test`], same rule as
+    /// [`Self::qt_translation_test_gen`].
+    pub qt_tts_test_gen: u64,
     /// Live result of the "Refresh models" action next to the Model
     /// picker (OpenAI-compatible provider only).
     pub qt_models_load: QtKeyTest,
+    /// Generation counter for [`Self::qt_models_load`]: a load for a new
+    /// endpoint or key supersedes the one in flight; the older response is
+    /// dropped without touching the status the newest request owns.
+    pub qt_models_load_gen: u64,
     /// Live result of the "Refresh TTS models" action under the TTS Model
     /// picker.
     pub qt_tts_models_load: QtKeyTest,
+    /// Generation counter for [`Self::qt_tts_models_load`], same rule as
+    /// [`Self::qt_models_load_gen`].
+    pub qt_tts_models_load_gen: u64,
     /// Model ids fetched from the OpenAI-compatible /models endpoint.
     /// Empty = never loaded → the model picker falls back to the hardcoded
     /// catalog.
@@ -265,6 +277,12 @@ pub struct DictState {
     /// Same bookkeeping for the TTS model list, which has its own
     /// endpoint and key.
     pub qt_tts_models_loaded_for: Option<(String, String)>,
+    /// Endpoint + key of the model list request currently in flight, if any.
+    /// Lets a duplicate request for the same target be ignored while one is
+    /// running, without blocking a request for a newly edited target.
+    pub qt_models_loading_for: Option<(String, String)>,
+    /// Same for the TTS model list request in flight.
+    pub qt_tts_models_loading_for: Option<(String, String)>,
     /// Note under the translation picker after its free-only filter moved
     /// the selection off a paid model, e.g. "Switched from A to B". Cleared
     /// on the next manual pick or filter change.
@@ -356,7 +374,6 @@ impl DictState {
             qt_tts_voice_picker: None,
             qt_tts_api_key_input: None,
             qt_tts_base_url_input: None,
-            qt_inputs_seeded: false,
             qt_popup_window: None,
             qt_replace_pending: false,
             qt_popup_mode: None,
@@ -370,15 +387,21 @@ impl DictState {
             window_calls_hint_dismissed: settings.window_calls_hint_dismissed,
             ai_setup_hint_dismissed: settings.ai_setup_hint_dismissed,
             qt_translation_test: QtKeyTest::Idle,
+            qt_translation_test_gen: 0,
             qt_tts_test: QtKeyTest::Idle,
+            qt_tts_test_gen: 0,
             qt_models_load: QtKeyTest::Idle,
+            qt_models_load_gen: 0,
             qt_tts_models_load: QtKeyTest::Idle,
+            qt_tts_models_load_gen: 0,
             qt_openai_models: Vec::new(),
             qt_tts_models: Vec::new(),
             qt_key_info: None,
             qt_models_autoloaded: false,
             qt_models_loaded_for: None,
             qt_tts_models_loaded_for: None,
+            qt_models_loading_for: None,
+            qt_tts_models_loading_for: None,
             qt_free_note: None,
             qt_free_note_tts: None,
             qt_setup,
@@ -527,15 +550,23 @@ impl DictState {
     }
 
     /// Persist quick_translate settings to disk along with the full settings.
+    ///
+    /// Goes through [`mdict_rs::settings::update`] so the in-memory cache
+    /// changes with the disk. Writing the file directly left that cache stale,
+    /// and the next `current()`-based write (consent, dictionary import) would
+    /// then overwrite the freshly saved settings with old values.
     pub fn save_settings(&mut self, _cx: &mut gpui::App) {
         let mut current = mdict_rs::settings::current();
         current.dictionaries = self.dictionaries.clone();
         current.quick_translate = self.quick_translate.clone();
         current.word_lookup = self.word_lookup.clone();
         current.auto_shortcuts = self.auto_shortcuts;
+        current.ai_setup_hint_dismissed = self.ai_setup_hint_dismissed;
         current.word_lookup_hint_dismissed = self.word_lookup_hint_dismissed;
         current.start_in_tray_hint_dismissed = self.start_in_tray_hint_dismissed;
-        let _ = mdict_rs::settings::save(&current);
+        if let Err(e) = mdict_rs::settings::update(current) {
+            tracing::warn!("settings: save failed: {e}");
+        }
 
         // The tray menu shows the quick-translate / lookup items only while
         // the feature is enabled, labeled with their configured hotkey —
@@ -608,5 +639,41 @@ impl DictState {
     ) {
         let key = crate::playback::tts_key(&self.quick_translate.tts);
         self.invalidate_tts_clips(source, translation, Some(&key));
+    }
+
+    /// The translation key, endpoint, or model changed: a test still in
+    /// flight describes the old configuration, so move its generation on
+    /// and return the visible status to Idle. Its late response is dropped.
+    pub fn reset_translation_test(&mut self) {
+        self.qt_translation_test_gen = self.qt_translation_test_gen.wrapping_add(1);
+        self.qt_translation_test = QtKeyTest::Idle;
+    }
+
+    /// Same as [`Self::reset_translation_test`] for the voice test.
+    pub fn reset_tts_test(&mut self) {
+        self.qt_tts_test_gen = self.qt_tts_test_gen.wrapping_add(1);
+        self.qt_tts_test = QtKeyTest::Idle;
+    }
+
+    /// The translation endpoint or key changed: a model list request still
+    /// in flight was for the old target, so move its generation on and
+    /// return the status to Idle. Its late response is dropped instead of
+    /// writing models for an endpoint the user already left or leaving the
+    /// status stuck on "Loading…".
+    pub fn invalidate_models_load(&mut self) {
+        crate::components::qt_catalog::invalidate_load(
+            &mut self.qt_models_load,
+            &mut self.qt_models_loading_for,
+            &mut self.qt_models_load_gen,
+        );
+    }
+
+    /// Same as [`Self::invalidate_models_load`] for the voice model list.
+    pub fn invalidate_tts_models_load(&mut self) {
+        crate::components::qt_catalog::invalidate_load(
+            &mut self.qt_tts_models_load,
+            &mut self.qt_tts_models_loading_for,
+            &mut self.qt_tts_models_load_gen,
+        );
     }
 }

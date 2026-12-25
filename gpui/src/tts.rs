@@ -128,11 +128,9 @@ impl AiTtsClient {
             } else {
                 tts.model.clone()
             },
-            voice: if tts.voice.is_empty() {
-                "alloy".to_string()
-            } else {
-                tts.voice.clone()
-            },
+            // Empty means "the model's own default" (see the OpenRouter
+            // preset): `speech_body` then leaves `voice` out entirely.
+            voice: tts.voice.trim().to_string(),
         }
     }
 
@@ -192,7 +190,11 @@ const PCM_CHANNELS: u16 = 1;
 ///
 /// Kept separate from the HTTP call so the shape can be asserted in tests:
 /// Gemini needs a voice object with a language code, every other
-/// OpenAI-compatible provider gets the plain voice string it documents.
+/// OpenAI-compatible provider gets the plain voice string it documents. An
+/// empty voice is left out of the body so the model uses its own default:
+/// a made-up name like `"alloy"` is rejected by providers that only accept
+/// their own voices (the free OpenRouter speech models), and the playback
+/// then silently falls back to the system voice.
 fn speech_body(
     model: &str,
     voice: &str,
@@ -204,20 +206,27 @@ fn speech_body(
     } else {
         "mp3"
     };
-    let voice = if is_gemini_tts(model) {
-        serde_json::json!({
-            "name": voice,
-            "languageCode": language_code(lang_hint),
-        })
-    } else {
-        serde_json::json!(voice)
-    };
-    serde_json::json!({
+    let mut body = serde_json::json!({
         "model": model,
-        "voice": voice,
         "input": input,
         "response_format": response_format,
-    })
+    });
+    // Empty means "the model's own default" (see the OpenRouter preset).
+    let voice = voice.trim();
+    if !voice.is_empty() {
+        // Gemini's native TTS models take a voice object `{name, languageCode}`
+        // instead of a bare name, and the language code has to match the
+        // text; every other provider gets the plain voice string.
+        body["voice"] = if is_gemini_tts(model) {
+            serde_json::json!({
+                "name": voice,
+                "languageCode": language_code(lang_hint),
+            })
+        } else {
+            serde_json::json!(voice)
+        };
+    }
+    body
 }
 
 /// BCP-47 `languageCode` for the text being spoken.
@@ -440,6 +449,42 @@ mod tests {
         let body = speech_body("gpt-audio-1.5", "coral", Some("fa"), "سلام");
         assert_eq!(body["voice"], "coral");
         assert_eq!(body["response_format"], "mp3");
+    }
+
+    #[test]
+    fn an_empty_voice_is_omitted_so_the_model_uses_its_default() {
+        // OpenRouter's free speech models have their own voices: sending a
+        // made-up "alloy" makes them reject the request.
+        for model in [
+            "fish-audio/s2.1-pro-free:free",
+            "heygen/heygen-voice-1-turbo:free",
+        ] {
+            let body = speech_body(model, "", Some("en"), "Hello");
+            assert!(body.get("voice").is_none(), "{model}: {body}");
+            assert_eq!(body["model"], model);
+            assert_eq!(body["input"], "Hello");
+        }
+        // Gemini formats its voice as an object; with no voice there is
+        // nothing to format, so it is left out too.
+        let body = speech_body("google/gemini-3.8-flash-tts", "", Some("en"), "Hello");
+        assert!(body.get("voice").is_none(), "{body}");
+        let body = speech_body("gpt-audio-1.5", "   ", None, "Hello");
+        assert!(body.get("voice").is_none(), "{body}");
+    }
+
+    #[test]
+    fn the_client_trims_the_configured_voice_and_keeps_an_empty_one_empty() {
+        let tts = TtsSettings {
+            voice: "  ".into(),
+            model: "fish-audio/s2.1-pro-free:free".into(),
+            ..TtsSettings::default()
+        };
+        assert!(AiTtsClient::new(&tts).voice.is_empty());
+        let tts = TtsSettings {
+            voice: " coral ".into(),
+            ..TtsSettings::default()
+        };
+        assert_eq!(AiTtsClient::new(&tts).voice, "coral");
     }
 
     #[test]

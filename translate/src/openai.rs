@@ -137,14 +137,25 @@ fn is_chat_model(id: &str) -> bool {
 /// Every hosted provider requires one. `mdict-rs` keeps its own copy of this
 /// rule for the settings UI; the two crates do not depend on each other.
 pub fn is_local_endpoint(base_url: &str) -> bool {
-    let lower = base_url.trim().trim_end_matches('/').to_ascii_lowercase();
-    let host = lower
+    let lower = base_url.trim().to_ascii_lowercase();
+    let rest = lower
         .trim_start_matches("http://")
         .trim_start_matches("https://")
         .split('/')
         .next()
         .unwrap_or("");
-    let host = host.split(':').next().unwrap_or(host);
+    // `user:pass@host:port` — the credentials are not the host.
+    let authority = rest.rsplit('@').next().unwrap_or(rest);
+    // A bracketed IPv6 literal such as `[::1]` keeps its brackets; splitting
+    // on the first `:` would cut it down to `[`.
+    let host = if authority.starts_with('[') {
+        match authority.find(']') {
+            Some(end) => &authority[..=end],
+            None => authority,
+        }
+    } else {
+        authority.split(':').next().unwrap_or(authority)
+    };
     host == "localhost"
         || host == "127.0.0.1"
         || host == "0.0.0.0"
@@ -314,12 +325,24 @@ struct ChatRequest<'a> {
 }
 
 /// Output budget for one translation: a floor that keeps OpenRouter's cost
-/// check small on short input, scaled up for long input. In the worst case
-/// (10k CJK chars -> ~10k tokens, tripled for a verbose model) it stays
-/// within a typical 16k-context model.
+/// check small on short input, scaled up for long input and capped at
+/// [`MAX_OUTPUT_TOKENS`].
+///
+/// The cap is 4096, not the model's full context: OpenRouter reserves the
+/// whole `max_tokens` budget for its cost check, so a larger budget makes
+/// small balances answer 402 ("can only afford N tokens"). Prompt plus budget
+/// stays inside a typical 16k-context model for inputs of realistic length;
+/// only a very long, very non-Latin text can get close.
 fn max_output_tokens(input_chars: usize) -> u32 {
-    (input_chars as u32).saturating_mul(3).clamp(1024, 16_384)
+    (input_chars as u32)
+        .saturating_mul(3)
+        .clamp(1024, MAX_OUTPUT_TOKENS)
 }
+
+/// Ceiling for [`max_output_tokens`]. OpenRouter reserves the whole budget
+/// for its cost check and small balances answer 402 above it, so the cap
+/// stays at the value the first bound used (4096).
+const MAX_OUTPUT_TOKENS: u32 = 4096;
 
 #[derive(Serialize)]
 struct ChatMessage<'a> {
@@ -649,8 +672,35 @@ mod tests {
     fn output_budget_scales_with_the_input_and_stays_bounded() {
         assert_eq!(max_output_tokens(0), 1024);
         assert_eq!(max_output_tokens(100), 1024);
-        assert_eq!(max_output_tokens(2000), 6000);
-        assert_eq!(max_output_tokens(10_000), 16_384);
+        assert_eq!(max_output_tokens(1000), 3000);
+        // The budget stops at the cap instead of growing to the full context:
+        // OpenRouter reserves max_tokens for its cost check.
+        assert_eq!(max_output_tokens(2000), MAX_OUTPUT_TOKENS);
+        assert_eq!(max_output_tokens(10_000), MAX_OUTPUT_TOKENS);
+    }
+
+    #[test]
+    fn ipv6_loopback_is_a_local_endpoint() {
+        for url in [
+            "http://localhost:11434/v1",
+            "http://127.0.0.1:1234/v1",
+            "http://my-box.local:8000/v1",
+            "http://[::1]:11434/v1",
+            "http://[::1]",
+            "  HTTP://[::1]:8080/v1  ",
+            "http://user:pass@localhost:11434/v1",
+        ] {
+            assert!(is_local_endpoint(url), "{url}");
+        }
+        for url in [
+            "https://api.openrouter.ai/api/v1",
+            "https://api.openai.com/v1",
+            "http://[2001:db8::1]:11434/v1",
+            "http://localhost:8080@evil.example/v1",
+            "",
+        ] {
+            assert!(!is_local_endpoint(url), "{url}");
+        }
     }
 
     #[test]

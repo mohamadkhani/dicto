@@ -12,6 +12,8 @@
 //! (`QuickTranslateSettings` / `TtsSettings`) stay as plain strings; this
 //! module only constrains *which* strings the UI offers.
 
+use crate::state::QtKeyTest;
+
 // ---------------------------------------------------------------------------
 // TTS: fallback models
 // ---------------------------------------------------------------------------
@@ -108,6 +110,73 @@ pub(crate) fn load_key(base_url: &str, api_key: &str) -> (String, String) {
 }
 
 // ---------------------------------------------------------------------------
+// Load bookkeeping
+// ---------------------------------------------------------------------------
+//
+// A `/models` load (translation or voice) keeps state on `DictState`: the
+// status it shows, the endpoint + key currently in flight, the endpoint + key
+// last requested, and a generation counter. The rules live here as plain
+// functions so they can be tested without GPUI.
+
+/// Mark the start of a load for `target` (endpoint + key) and return the
+/// generation the request must carry.
+///
+/// A duplicate click for the target already in flight returns `None`: the
+/// request in flight is about to answer for it. A different target — the
+/// endpoint or key changed while a load was running — supersedes the old
+/// request instead: the generation moves on so its response is dropped
+/// ([`response_is_current`]), and the new request owns the status. The
+/// target is recorded before the request goes out, so a failed attempt is
+/// not retried in a loop.
+pub(crate) fn start_load(
+    status: &mut QtKeyTest,
+    loading_for: &mut Option<(String, String)>,
+    loaded_for: &mut Option<(String, String)>,
+    generation: &mut u64,
+    target: (String, String),
+) -> Option<u64> {
+    if matches!(status, QtKeyTest::Running) && loading_for.as_ref() == Some(&target) {
+        return None;
+    }
+    *generation = generation.wrapping_add(1);
+    *status = QtKeyTest::Running;
+    *loaded_for = Some(target.clone());
+    *loading_for = Some(target);
+    Some(*generation)
+}
+
+/// Whether a response started at `started` still owns the status and the
+/// cached model list. A newer load for another target, or an edit of the
+/// endpoint or key, moved the generation on.
+pub(crate) fn response_is_current(generation: u64, started: u64) -> bool {
+    generation == started
+}
+
+/// The request that owns the status finished with `outcome`.
+pub(crate) fn finish_load(
+    status: &mut QtKeyTest,
+    loading_for: &mut Option<(String, String)>,
+    outcome: QtKeyTest,
+) {
+    *loading_for = None;
+    *status = outcome;
+}
+
+/// The endpoint or key was edited: whatever was in flight describes the old
+/// target, so move the generation on and return the status to Idle. Its late
+/// response is dropped instead of writing models for an endpoint the user
+/// already left, and the status can never stay stuck on "Loading…".
+pub(crate) fn invalidate_load(
+    status: &mut QtKeyTest,
+    loading_for: &mut Option<(String, String)>,
+    generation: &mut u64,
+) {
+    *generation = generation.wrapping_add(1);
+    *status = QtKeyTest::Idle;
+    *loading_for = None;
+}
+
+// ---------------------------------------------------------------------------
 // Target languages
 // ---------------------------------------------------------------------------
 
@@ -121,6 +190,7 @@ pub const TARGET_LANGS: &[&str] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::QtKeyTest;
 
     fn ids(list: &[&str]) -> Vec<String> {
         list.iter().map(|id| (*id).to_string()).collect()
@@ -192,5 +262,114 @@ mod tests {
             load_key("https://api.openai.com/v1", ""),
             load_key("https://api.openai.com/v1", "sk-1")
         );
+    }
+
+    fn target(url: &str, key: &str) -> (String, String) {
+        load_key(url, key)
+    }
+
+    #[test]
+    fn a_duplicate_load_for_the_same_target_is_ignored() {
+        let mut status = QtKeyTest::Idle;
+        let mut loading = None;
+        let mut loaded = None;
+        let mut generation = 0;
+
+        let first = start_load(
+            &mut status,
+            &mut loading,
+            &mut loaded,
+            &mut generation,
+            target("https://a.example/v1", ""),
+        );
+        assert!(first.is_some());
+        assert_eq!(status, QtKeyTest::Running);
+
+        // Same target while still running: no second request.
+        let again = start_load(
+            &mut status,
+            &mut loading,
+            &mut loaded,
+            &mut generation,
+            target("https://a.example/v1", ""),
+        );
+        assert_eq!(again, None);
+        assert_eq!(generation, first.unwrap());
+    }
+
+    #[test]
+    fn a_load_for_a_new_target_supersedes_the_one_in_flight() {
+        let mut status = QtKeyTest::Idle;
+        let mut loading = None;
+        let mut loaded = None;
+        let mut generation = 0;
+
+        let first = start_load(
+            &mut status,
+            &mut loading,
+            &mut loaded,
+            &mut generation,
+            target("https://a.example/v1", ""),
+        )
+        .unwrap();
+        // The user pastes a key (or switches URL) while the first is running.
+        let second = start_load(
+            &mut status,
+            &mut loading,
+            &mut loaded,
+            &mut generation,
+            target("https://a.example/v1", "sk-1"),
+        )
+        .unwrap();
+
+        assert_ne!(first, second);
+        assert_eq!(status, QtKeyTest::Running);
+        assert_eq!(loading, Some(target("https://a.example/v1", "sk-1")));
+        assert_eq!(loaded, Some(target("https://a.example/v1", "sk-1")));
+        // The old response no longer owns the status, so dropping it leaves
+        // the newer request's "Loading…" in place...
+        assert!(!response_is_current(generation, first));
+        assert_eq!(status, QtKeyTest::Running);
+
+        // ...and the newer response finishes it.
+        assert!(response_is_current(generation, second));
+        finish_load(&mut status, &mut loading, QtKeyTest::Ok("done".into()));
+        assert_eq!(status, QtKeyTest::Ok("done".into()));
+        assert_eq!(loading, None);
+    }
+
+    #[test]
+    fn an_edit_invalidates_the_load_in_flight_and_unsticks_the_status() {
+        let mut status = QtKeyTest::Idle;
+        let mut loading = None;
+        let mut loaded = None;
+        let mut generation = 0;
+
+        let first = start_load(
+            &mut status,
+            &mut loading,
+            &mut loaded,
+            &mut generation,
+            target("https://a.example/v1", ""),
+        )
+        .unwrap();
+        // Editing the endpoint/key returns the status to Idle so the button
+        // is usable again and autoload can retry; the generation moves on
+        // so the old response is dropped.
+        invalidate_load(&mut status, &mut loading, &mut generation);
+        assert_eq!(status, QtKeyTest::Idle);
+        assert_eq!(loading, None);
+        assert!(!response_is_current(generation, first));
+
+        // A fresh load is allowed after the edit.
+        let second = start_load(
+            &mut status,
+            &mut loading,
+            &mut loaded,
+            &mut generation,
+            target("https://a.example/v1", ""),
+        )
+        .unwrap();
+        assert!(response_is_current(generation, second));
     }
 }

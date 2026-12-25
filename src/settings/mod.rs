@@ -428,9 +428,19 @@ pub fn current() -> Settings {
 /// Replace the settings on disk and in memory. Caller is responsible for
 /// telling the rest of the system to react (re-index, rebuild pools).
 pub fn update(new: Settings) -> anyhow::Result<()> {
+    replace(&SETTINGS, new, save)
+}
+
+/// Shared body of [`update`]: write through `persist` first, and only then
+/// swap the in-memory cache. A failed write leaves memory matching the disk.
+fn replace(
+    cache: &RwLock<Settings>,
+    new: Settings,
+    persist: impl FnOnce(&Settings) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
     let cleaned = merge_with_disk(new);
-    save(&cleaned)?;
-    *SETTINGS.write().unwrap() = cleaned;
+    persist(&cleaned)?;
+    *cache.write().unwrap() = cleaned;
     Ok(())
 }
 
@@ -638,6 +648,44 @@ mod tests {
         assert_eq!(s.quick_translate.api_base_url, free::OPENROUTER_BASE_URL);
         assert_eq!(s.quick_translate.api_key, "sk-or-v1-abc");
         assert_eq!(s.quick_translate.model, free::FREE_TEXT_MODELS[0]);
+    }
+
+    #[test]
+    fn update_writes_the_file_before_it_replaces_the_cache() {
+        let cache = RwLock::new(Settings::default());
+        let mut next = Settings::default();
+        next.quick_translate.api_key = "sk-or-new".to_string();
+        next.telemetry_consent = TelemetryConsent::OptedIn;
+
+        let mut persisted = None;
+        replace(&cache, next, |cleaned| {
+            persisted = Some(cleaned.clone());
+            Ok(())
+        })
+        .unwrap();
+
+        // The exact cleaned settings reached the writer...
+        let persisted = persisted.expect("persist called");
+        assert_eq!(persisted.quick_translate.api_key, "sk-or-new");
+        assert_eq!(persisted.telemetry_consent, TelemetryConsent::OptedIn);
+        // ...and memory now holds them, so a later update_consent-style read
+        // of `current()` keeps the fresh key and consent.
+        let cached = cache.read().unwrap().clone();
+        assert_eq!(cached.quick_translate.api_key, "sk-or-new");
+        assert_eq!(cached.telemetry_consent, TelemetryConsent::OptedIn);
+    }
+
+    #[test]
+    fn a_failed_write_leaves_the_cache_untouched() {
+        let mut initial = Settings::default();
+        initial.quick_translate.api_key = "sk-or-kept".to_string();
+        let cache = RwLock::new(initial);
+
+        let mut next = Settings::default();
+        next.quick_translate.api_key = "sk-or-lost".to_string();
+        let err = replace(&cache, next, |_| anyhow::bail!("disk full")).unwrap_err();
+        assert!(err.to_string().contains("disk full"));
+        assert_eq!(cache.read().unwrap().quick_translate.api_key, "sk-or-kept");
     }
 
     #[test]

@@ -41,8 +41,6 @@ pub struct ProviderPreset {
     pub key_url: Option<&'static str>,
     /// Label for the key link, e.g. "Open AI keys page".
     pub key_label: &'static str,
-    /// Where the key lives in that dashboard, in one short sentence.
-    pub key_hint: &'static str,
     /// The dashboard walkthrough, one short sentence per step. Shown as a
     /// numbered list so "get a key" is a checklist, not a hunt.
     pub steps: &'static [&'static str],
@@ -75,16 +73,6 @@ impl ProviderPreset {
     pub fn speaks(&self) -> bool {
         !self.tts_model.is_empty()
     }
-
-    /// Host shown in the card when space is tight (`api.openrouter.ai`).
-    pub fn host(&self) -> &'static str {
-        self.base_url
-            .trim_start_matches("https://")
-            .trim_start_matches("http://")
-            .split('/')
-            .next()
-            .unwrap_or(self.base_url)
-    }
 }
 
 /// The "bring your own endpoint" choice.
@@ -100,7 +88,6 @@ pub const CUSTOM: ProviderPreset = ProviderPreset {
     key_url: None,
     models: &[],
     key_label: "",
-    key_hint: "",
     steps: &[
         "Open your provider's dashboard.",
         "Create an API key.",
@@ -126,7 +113,6 @@ pub const PRESETS: &[ProviderPreset] = &[
         base_url: free::OPENROUTER_BASE_URL,
         key_url: Some("https://openrouter.ai/settings/keys"),
         key_label: "Open AI keys page",
-        key_hint: "Settings → Keys → Create key",
         steps: &[
             "Sign in with Google, GitHub, or email.",
             "Open Settings → Keys and choose Create key.",
@@ -173,7 +159,6 @@ pub const PRESETS: &[ProviderPreset] = &[
         key_url: None,
         models: &[],
         key_label: "",
-        key_hint: "No key needed",
         steps: &[
             "Install Ollama and run ollama pull qwen3:4b.",
             "Keep Ollama running. No key is needed.",
@@ -216,6 +201,31 @@ fn normalize(url: &str) -> String {
     url.trim().trim_end_matches('/').to_ascii_lowercase()
 }
 
+/// The host part of `base_url`, without scheme, userinfo, port, or path.
+///
+/// A bracketed IPv6 literal such as `[::1]` keeps its brackets; splitting on
+/// the first `:` would otherwise cut it down to `[`. Split out so the local
+/// check can be tested without a network.
+fn host_of(base_url: &str) -> &str {
+    let rest = base_url
+        .trim()
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .split('/')
+        .next()
+        .unwrap_or("");
+    // `user:pass@host:port` — the credentials are not the host.
+    let authority = rest.rsplit('@').next().unwrap_or(rest);
+    if authority.starts_with('[') {
+        match authority.find(']') {
+            Some(end) => &authority[..=end],
+            None => authority,
+        }
+    } else {
+        authority.split(':').next().unwrap_or(authority)
+    }
+}
+
 /// Whether `base_url` points at a server on this machine.
 ///
 /// A local server needs no key, so the "is this configured?" check and the
@@ -223,14 +233,8 @@ fn normalize(url: &str) -> String {
 /// is on the host, not a provider name, because a user may run a local
 /// server on any port or a LAN address.
 pub fn is_local_url(base_url: &str) -> bool {
-    let lower = normalize(base_url);
-    let host = lower
-        .trim_start_matches("http://")
-        .trim_start_matches("https://")
-        .split('/')
-        .next()
-        .unwrap_or("");
-    let host = host.split(':').next().unwrap_or(host);
+    let lower = base_url.trim().to_ascii_lowercase();
+    let host = host_of(&lower);
     host == "localhost"
         || host == "127.0.0.1"
         || host == "0.0.0.0"
@@ -251,7 +255,6 @@ pub fn apply(preset: &ProviderPreset, qt: &mut QuickTranslateSettings) {
     let switching = normalize(&qt.api_base_url) != normalize(preset.base_url);
     if switching {
         qt.api_key.clear();
-        qt.tts.api_key.clear();
     }
 
     let old_base = qt.api_base_url.clone();
@@ -267,6 +270,12 @@ pub fn apply(preset: &ProviderPreset, qt: &mut QuickTranslateSettings) {
         || old_base.trim().is_empty()
         || normalize(&qt.tts.api_base_url) == normalize(&old_base);
     if voice_follows {
+        // The shared voice key belonged to the old endpoint too, so it moves
+        // with it: cleared on a switch, kept when the same preset is picked
+        // again (the user then keeps typing in the translation key field).
+        if switching {
+            qt.tts.api_key.clear();
+        }
         qt.tts.api_base_url = preset.base_url.to_string();
         qt.tts.model = preset.tts_model.to_string();
         qt.tts.voice = preset.voice.to_string();
@@ -334,12 +343,21 @@ mod tests {
             "http://127.0.0.1:1234/v1",
             "  HTTP://LOCALHOST:8080/v1  ",
             "http://my-box.local:8000/v1",
+            "http://[::1]:11434/v1",
+            "http://[::1]",
+            "  HTTP://[::1]:8080/v1  ",
+            "http://user:pass@localhost:11434/v1",
         ] {
             assert!(is_local_url(url), "{url}");
         }
         for url in [
             "https://api.openrouter.ai/api/v1",
             "https://api.openai.com/v1",
+            "http://[2001:db8::1]:11434/v1",
+            "http://[::ffff:10.0.0.1]:11434/v1",
+            "http://localhost.example.com:11434/v1",
+            // Not `localhost`, even though its port makes it look like one.
+            "http://localhost:8080@evil.example/v1",
             "",
         ] {
             assert!(!is_local_url(url), "{url}");
@@ -391,14 +409,33 @@ mod tests {
         assert_eq!(qt.tts.api_base_url, free::OPENROUTER_BASE_URL);
         assert!(qt.tts.enabled);
 
-        // The user points the voice at a different server of its own.
+        // The user points the voice at a different server of its own, with
+        // a key issued there.
         qt.tts.api_base_url = "https://voice.example/v1".to_string();
+        qt.tts.api_key = "voice-key".to_string();
         qt.tts.model = "my-voice".to_string();
         apply(PRESETS.iter().find(|p| p.id == "local").unwrap(), &mut qt);
         assert_eq!(qt.api_base_url, "http://localhost:11434/v1");
         assert_eq!(qt.tts.api_base_url, "https://voice.example/v1");
+        // Its key belongs to that endpoint, not to the old shared provider.
+        assert_eq!(qt.tts.api_key, "voice-key");
         assert_eq!(qt.tts.model, "my-voice");
         assert!(qt.tts.enabled);
+    }
+
+    #[test]
+    fn switching_provider_clears_a_shared_key_from_the_voice_side() {
+        // A fresh install whose key sits on the shared voice endpoint still
+        // drops it on a switch: that key was issued for the old provider.
+        let mut qt = QuickTranslateSettings::default();
+        qt.tts.api_base_url = "https://api.openai.com/v1".to_string();
+        qt.tts.api_key = "sk-old".to_string();
+        apply(
+            PRESETS.iter().find(|p| p.id == "openrouter").unwrap(),
+            &mut qt,
+        );
+        assert!(qt.tts.api_key.is_empty());
+        assert_eq!(qt.tts.api_base_url, free::OPENROUTER_BASE_URL);
     }
 
     #[test]

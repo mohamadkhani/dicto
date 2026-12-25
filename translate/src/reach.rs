@@ -29,8 +29,9 @@ pub enum Reach {
 
 /// How long a probe may take before it counts as "no answer".
 ///
-/// The card runs four of these at once on a background thread, so the whole
-/// list settles in this time rather than four times it.
+/// [`probe_all`] runs one of these per provider at once on background
+/// threads, so the whole list settles in this time rather than once per
+/// provider.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Ask `{base_url}/models` whether this provider answers from here.
@@ -92,7 +93,7 @@ pub fn describe(reach: Reach, local: bool) -> Option<&'static str> {
 /// Probe every provider at once and return the results in the input order.
 ///
 /// One thread per provider keeps the card responsive: the whole list settles
-/// in about one probe timeout instead of the sum of four.
+/// in about one probe timeout instead of the sum of each provider's.
 pub fn probe_all(base_urls: &[&str]) -> Vec<Reach> {
     std::thread::scope(|scope| {
         let handles: Vec<_> = base_urls

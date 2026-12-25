@@ -86,10 +86,10 @@ impl SetupState {
     /// Build the walk for the current settings.
     ///
     /// Only unfinished first-run work is included: a decided privacy choice,
-    /// at least one dictionary, and a working AI provider are each skipped.
+    /// at least one dictionary, and a working AI provider are each skipped
+    /// (a dismissed AI hint counts as skipped too, see [`pending_steps`]).
     /// When nothing is pending the assistant still opens the AI walk, because
     /// changing providers is exactly what the settings entry is for.
-    /// The walk the app offers on its own: only work that is still missing.
     pub fn open(settings: &mdict_rs::settings::Settings) -> Self {
         Self::build(settings, false)
     }
@@ -202,6 +202,11 @@ pub fn all_steps() -> Vec<WizardStep> {
 }
 
 /// First-run work that is still unfinished, in the order it is asked for.
+///
+/// A dismissed AI hint ("Later" on the banner, or "Skip for now" in the
+/// wizard) takes the AI step off the automatic first-run walk, so the wizard
+/// does not reopen on every launch. The explicit "Setup assistant" action
+/// still shows every step via [`all_steps`].
 pub fn pending_steps(settings: &mdict_rs::settings::Settings) -> Vec<WizardStep> {
     let mut steps = Vec::new();
     if matches!(
@@ -213,7 +218,7 @@ pub fn pending_steps(settings: &mdict_rs::settings::Settings) -> Vec<WizardStep>
     if settings.dictionaries.is_empty() {
         steps.push(WizardStep::Dictionaries);
     }
-    if !settings.quick_translate.is_ready() {
+    if !settings.quick_translate.is_ready() && !settings.ai_setup_hint_dismissed {
         steps.push(WizardStep::Ai);
     }
     steps
@@ -466,6 +471,33 @@ mod tests {
 
         settings.quick_translate.api_base_url = "http://localhost:11434/v1".into();
         assert!(pending_steps(&settings).is_empty());
+    }
+
+    #[test]
+    fn a_dismissed_ai_hint_takes_the_ai_step_off_the_first_run_walk() {
+        let mut settings = mdict_rs::settings::Settings::default();
+        settings.telemetry_consent = mdict_rs::settings::TelemetryConsent::OptedOut;
+        settings.dictionaries = vec![mdict_rs::settings::DictEntry {
+            path: "dictionary.mdx".into(),
+            enabled: true,
+            short_name: String::new(),
+        }];
+        settings.ai_setup_hint_dismissed = true;
+
+        // Nothing pending: the first-run wizard must not open.
+        assert!(pending_steps(&settings).is_empty());
+
+        // The explicit assistant still shows every step.
+        let setup = SetupState::open_all(&settings);
+        assert_eq!(setup.steps, all_steps());
+        assert_eq!(setup.current(), WizardStep::Privacy);
+
+        // Privacy still pending but AI dismissed: only privacy is asked.
+        settings.telemetry_consent = mdict_rs::settings::TelemetryConsent::Undecided;
+        assert_eq!(pending_steps(&settings), vec![WizardStep::Privacy]);
+        let setup = SetupState::open(&settings);
+        assert_eq!(setup.steps, vec![WizardStep::Privacy]);
+        assert_eq!(setup.current(), WizardStep::Privacy);
     }
 
     #[test]

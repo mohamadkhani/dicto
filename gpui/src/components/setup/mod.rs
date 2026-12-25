@@ -29,7 +29,8 @@ pub use state::*;
 /// Probe every built-in provider once, off the UI thread.
 ///
 /// The function is idempotent: it returns immediately while a probe is in
-/// flight or once results exist. "Check again" calls [`reprobe`] instead.
+/// flight or once results exist, so every render of the AI step is free to
+/// call it.
 pub fn start_probe(state: &Entity<DictState>, cx: &mut gpui::App) {
     let (probing, has_results) = {
         let s = state.read(cx);
@@ -733,7 +734,17 @@ fn provider_row(
             s.qt_setup.go_to_ai(AiStep::Key);
             s.qt_setup.connected = false;
             s.qt_setup.advanced = false;
-            s.qt_translation_test = QtKeyTest::Idle;
+            // The provider's endpoint and key were just replaced: a test
+            // still in flight describes the previous service, and the old
+            // target's model list / running load no longer fits. A voice
+            // endpoint of its own keeps its list.
+            s.reset_translation_test();
+            s.qt_models_loaded_for = None;
+            s.invalidate_models_load();
+            if s.quick_translate.tts.api_base_url == s.quick_translate.api_base_url {
+                s.qt_tts_models_loaded_for = None;
+                s.invalidate_tts_models_load();
+            }
             s.save_settings(cx);
             s.reload_translator(cx);
             cx.notify();
@@ -1151,6 +1162,7 @@ fn model_field(
                 && let Some(model) = provider.models.iter().find(|m| m.free)
             {
                 s.quick_translate.model = model.id.to_string();
+                s.reset_translation_test();
                 s.reload_translator(cx);
             }
             s.qt_free_note = None;
@@ -1276,7 +1288,7 @@ fn model_radio_row(
             state.update(cx, |s, cx| {
                 s.quick_translate.model = id.to_string();
                 s.qt_free_note = None;
-                s.qt_translation_test = QtKeyTest::Idle;
+                s.reset_translation_test();
                 s.save_settings(cx);
                 s.reload_translator(cx);
                 cx.notify();
@@ -1376,7 +1388,24 @@ fn voice_section(
                     free_on,
                     move |want, cx| {
                         free_state.update(cx, |s, cx| {
-                            s.quick_translate.tts.free_only = want;
+                            // Same rule as the settings tab: a paid model the
+                            // filter just hid must not stay selected and keep
+                            // playing. A changed voice also stops the sample
+                            // clips and drops the old "Test voice" result.
+                            let (switched, model_changed) = {
+                                let before = s.quick_translate.tts.model.clone();
+                                let switched =
+                                    crate::components::quick_translate_panel::apply_tts_free_filter(
+                                        s, want,
+                                    );
+                                (switched, switched && s.quick_translate.tts.model != before)
+                            };
+                            if switched {
+                                s.invalidate_tts_clips_for_settings(None, None);
+                            }
+                            if model_changed {
+                                s.stop_sample_clips();
+                            }
                             s.save_settings(cx);
                             cx.notify();
                         });
@@ -1402,6 +1431,13 @@ fn voice_section(
         // A voice that cannot speak this language is not a voice for it:
         // the row says "system" so the promise in the design holds.
         let speaks = provider.speaks() && tts_on && crate::tts::ai_voice_speaks(Some(lang), &tts);
+        // A voice with no name of its own takes the model's default: show
+        // just the model instead of a dangling "model · " separator.
+        let voice_label = if tts.voice.is_empty() {
+            tts.model.clone()
+        } else {
+            format!("{} · {}", tts.model, tts.voice)
+        };
         let mut row = h_flex()
             .w_full()
             .items_center()
@@ -1427,7 +1463,7 @@ fn voice_section(
                     .text_size(px(11.))
                     .text_color(colors::text_secondary())
                     .child(SharedString::from(if speaks {
-                        format!("{} · {}", tts.model, tts.voice)
+                        voice_label
                     } else {
                         String::from("Your computer speaks this side.")
                     })),
@@ -1479,21 +1515,27 @@ fn finish_setup(state: Entity<DictState>, window: &mut Window, cx: &mut gpui::Ap
     window.close_dialog(cx);
 }
 
-/// Open the guided setup in its own dialog.
+/// The explicit assistant action (Settings → General): every step,
+/// including finished ones, starting from Privacy.
 ///
 /// The wizard is a one-off walk, not a settings page: a clean modal keeps the
-/// form behind it untouched and gives every step the whole width. Each open
-/// starts from the first step; a half-finished attempt from last week is more
-/// confusing than helpful.
-/// The explicit assistant action: every step, including finished ones.
+/// form behind it untouched and gives every step the whole width.
 pub fn open_assistant(state: Entity<DictState>, window: &mut Window, cx: &mut gpui::App) {
     let setup = SetupState::open_all(&mdict_rs::settings::current());
     open_with_steps(state, setup, window, cx);
 }
 
 /// Entry points that only need what is missing (banner, popup).
+///
+/// The user asked for the AI setup explicitly here, so the walk always
+/// includes the AI step — even after a previous "Skip for now" or "Later"
+/// dismissed the automatic first-run prompt. It starts at the first pending
+/// step, which is the AI step when nothing else is missing.
 pub fn open_pending(state: Entity<DictState>, window: &mut Window, cx: &mut gpui::App) {
-    let setup = SetupState::open(&mdict_rs::settings::current());
+    let mut setup = SetupState::open(&mdict_rs::settings::current());
+    if !setup.has_ai() {
+        setup.steps.push(WizardStep::Ai);
+    }
     open_with_steps(state, setup, window, cx);
 }
 
@@ -1519,7 +1561,9 @@ fn open_with_steps(
     state.update(cx, |s, _| {
         s.stop_sample_clips();
         s.qt_setup = setup;
-        s.qt_translation_test = QtKeyTest::Idle;
+        // A fresh walk starts with no test shown; any test still in flight
+        // from a previous open must not land in it.
+        s.reset_translation_test();
     });
 
     // Never taller than the window it lives in: a fixed 600 overflowed the
@@ -1539,8 +1583,25 @@ fn open_with_steps(
             .overlay_closable(true)
             // The dialog can close without going through our buttons (X,
             // Escape, overlay click): stop a sample that is still playing
-            // so audio does not outlive its button.
+            // so audio does not outlive its button, and record an implicit
+            // privacy choice, exactly as the standalone consent dialog did.
             .on_close(move |_, _, cx| {
+                let on_privacy = close_state.read(cx).qt_setup.current() == WizardStep::Privacy;
+                // Only when the user never pressed Allow / Don't Allow: those
+                // already persisted their choice before closing. Closing the
+                // privacy step without choosing means "don't ask again", so
+                // the first-run wizard does not reopen just for privacy.
+                if on_privacy
+                    && matches!(
+                        mdict_rs::settings::current().telemetry_consent,
+                        mdict_rs::settings::TelemetryConsent::Undecided
+                    )
+                {
+                    crate::components::consent_dialog::set_consent(
+                        mdict_rs::settings::TelemetryConsent::OptedOut,
+                        cx,
+                    );
+                }
                 close_state.update(cx, |s, cx| {
                     s.stop_sample_clips();
                     cx.notify();
@@ -1766,9 +1827,10 @@ fn action_bar(state: &Entity<DictState>, cx: &mut gpui::App) -> gpui::AnyElement
         },
     };
 
-    // The AI step can be skipped as a whole: the banner keeps offering it.
-    // Privacy is not skippable, and the dictionary step already advances
-    // without requiring a file.
+    // The AI step can be skipped as a whole; the settings entry in the
+    // banner's "Set up" and the Setup assistant still open it. Privacy is not
+    // skippable, and the dictionary step already advances without requiring a
+    // file.
     let skip = current == WizardStep::Ai;
 
     // Positions never change between steps: Skip (when there is one) is the
@@ -1792,6 +1854,11 @@ fn action_bar(state: &Entity<DictState>, cx: &mut gpui::App) -> gpui::AnyElement
             move |window, cx| {
                 skip_state.update(cx, |s, cx| {
                     s.stop_sample_clips();
+                    // Skipping the AI step is the same decision as "Later" on
+                    // the hint banner: persist it so the first-run walk stops
+                    // asking and the banner stays hidden.
+                    s.ai_setup_hint_dismissed = true;
+                    s.save_settings(cx);
                     cx.notify();
                 });
                 window.close_dialog(cx);

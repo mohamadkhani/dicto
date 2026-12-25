@@ -290,7 +290,11 @@ impl OptionsPanel {
                 let state = state.clone();
                 move |id, _window, cx| {
                     let model = id.to_string();
-                    commit(&state, cx, |st| st.quick_translate.model = model);
+                    commit(&state, cx, |st| {
+                        st.quick_translate.model = model;
+                        // A test in flight describes the replaced model.
+                        st.reset_translation_test();
+                    });
                 }
             },
             window,
@@ -326,6 +330,7 @@ impl OptionsPanel {
                 move |id, _window, cx| {
                     commit(&state, cx, |st| {
                         st.quick_translate.tts.model = id.to_string();
+                        st.reset_tts_test();
                         // A model without a published voice list takes its
                         // default voice — drop the stale one.
                         let voiceless = st
@@ -357,6 +362,7 @@ impl OptionsPanel {
                 move |id, _window, cx| {
                     commit(&state, cx, |st| {
                         st.quick_translate.tts.voice = id.to_string();
+                        st.reset_tts_test();
                     });
                     // A clip loaded with the old voice is no longer correct.
                     state.update(cx, |st, _cx| {
