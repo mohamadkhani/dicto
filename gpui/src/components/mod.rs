@@ -2,6 +2,7 @@ pub mod about_panel;
 pub mod banner;
 pub mod consent_dialog;
 pub mod detail_panel;
+pub mod dialog_fit;
 pub mod download_panel;
 pub mod general_panel;
 pub mod import_panel;

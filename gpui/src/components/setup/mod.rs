@@ -1566,19 +1566,20 @@ fn open_with_steps(
         s.reset_translation_test();
     });
 
-    // Never taller than the window it lives in: a fixed 600 overflowed the
-    // default window and cut the bottom of the dialog.
-    let viewport_h = f32::from(window.viewport_size().height);
-    let dialog_h = (viewport_h - 120.).clamp(420., 600.);
-
+    // Never taller than the window it lives in: the card is positioned at
+    // `margin_top` and is not shrunk to fit, so size it from the window on
+    // every render (see `fit_dialog`); the builder re-runs when the window
+    // resizes.
     let close_state = state.clone();
-    window.open_dialog(cx, move |dialog, _window, _cx| {
+    window.open_dialog(cx, move |dialog, window, _cx| {
         let state = state.clone();
         let close_state = close_state.clone();
+        let fit = crate::components::dialog_fit::fit_dialog(window, 560., 600.);
         dialog
             .title(div().child("Set up Dicto"))
-            .w(px(560.))
-            .h(px(dialog_h))
+            .w(fit.width)
+            .h(fit.height)
+            .margin_top(fit.margin_top)
             .close_button(true)
             .overlay_closable(true)
             // The dialog can close without going through our buttons (X,
