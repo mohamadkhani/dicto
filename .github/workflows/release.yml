@@ -181,7 +181,8 @@ jobs:
 
   # Publishes the .deb to the gh-pages APT repository (dists/stable layout,
   # Release signed with the APT_GPG_PRIVATE_KEY secret). The repository must
-  # have GitHub Pages enabled for the gh-pages branch.
+  # have GitHub Pages enabled for the gh-pages branch. Skipped (instead of
+  # failing the release) while the signing key secret is not provisioned.
   publish-apt:
     needs: [release]
     runs-on: ubuntu-latest
@@ -201,10 +202,13 @@ jobs:
           path: artifacts
 
       - name: Publish APT repository
+        # Secrets cannot be tested in a job-level `if:`; gate the step on the
+        # signing key being provisioned, so a tag without it stays green.
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
           VERSION: ${{ github.ref_name }}
+        if: env.APT_GPG_PRIVATE_KEY != ''
         run: |
           set -euo pipefail
           VERSION="${VERSION#v}"
