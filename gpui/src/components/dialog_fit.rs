@@ -128,7 +128,7 @@ mod window_tests {
         });
         visual.simulate_resize(size(px(920.), px(680.)));
         visual.run_until_parked();
-        visual.update(|window, cx| open_probe_dialog(window, cx));
+        visual.update(open_probe_dialog);
         visual.run_until_parked();
 
         let probe = visual
