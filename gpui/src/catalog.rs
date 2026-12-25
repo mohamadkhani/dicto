@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 
-pub const CATALOG_URL: &str = "https://dicto-files.logicamp.dev/catalog.json";
+pub const CATALOG_URL: &str = "https://dicto-files.mohamadkhani.pro/catalog.json";
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct DictCatalog {
@@ -125,10 +125,14 @@ pub fn format_bytes(bytes: u64) -> String {
 }
 
 pub fn cache_path() -> PathBuf {
+    // v2: the v1 cache was fetched from the retired `dicto-files.logicamp.dev`
+    // host and carries a `base_url` on that dead domain, which would make
+    // downloads fail for up to 24h after upgrading. A new file name makes
+    // those stale entries unreachable without touching the old file.
     mdict_rs::config::dirs_config_path()
         .parent()
         .unwrap_or(&mdict_rs::config::dirs_config_path())
-        .join("catalog-cache.json")
+        .join("catalog-cache-v2.json")
 }
 
 pub fn fetch_catalog() -> anyhow::Result<DictCatalog> {
@@ -161,4 +165,48 @@ pub fn fetch_catalog() -> anyhow::Result<DictCatalog> {
     let _ = std::fs::write(&cached, &text);
 
     Ok(catalog)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_url_is_served_from_the_owned_domain() {
+        assert_eq!(
+            CATALOG_URL,
+            "https://dicto-files.mohamadkhani.pro/catalog.json"
+        );
+        assert!(!CATALOG_URL.contains("logicamp.dev"));
+    }
+
+    #[test]
+    fn cache_path_does_not_reuse_the_retired_host_cache() {
+        let path = cache_path();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        assert_ne!(name, "catalog-cache.json");
+        assert_eq!(name, "catalog-cache-v2.json");
+    }
+
+    #[test]
+    fn download_urls_follow_the_catalog_base_url() {
+        let entry: DictCatalogEntry = serde_json::from_str(
+            r#"{
+                "id": "wordnet-3.1",
+                "name": "WordNet 3.1",
+                "description": "d",
+                "lang_from": "en",
+                "lang_to": "en",
+                "license": "WordNet License",
+                "files": [{ "filename": "WordNet.mdx", "size_bytes": 1, "sha256": "" }]
+            }"#,
+        )
+        .unwrap();
+        let urls = entry.download_urls("https://dicto-files.mohamadkhani.pro/");
+        assert_eq!(urls.len(), 1);
+        assert_eq!(
+            urls[0].0,
+            "https://dicto-files.mohamadkhani.pro/wordnet-3.1/WordNet.mdx"
+        );
+    }
 }

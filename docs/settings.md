@@ -156,7 +156,7 @@ which checks `~/.config/dicto/dicts/<id>/.version`:
    renderer.
 
 **Catalog caching** — the fetched catalog is cached at
-`~/.config/dicto/catalog-cache.json` with a 24-hour TTL.
+`~/.config/dicto/catalog-cache-v2.json` with a 24-hour TTL.
 
 ### First-run init dialog
 

@@ -86,7 +86,7 @@ to keep the library honest about its dependencies.
 │   ~/.config/dicto/dicts/<id>/<filename>.mdd                  │
 │   ~/.config/dicto/dicts/<id>/.version                        │
 │   ~/.config/dicto/settings.toml                             │
-│   ~/.config/dicto/catalog-cache.json                        │
+│   ~/.config/dicto/catalog-cache-v2.json                     │
 └──────────────────────────────────────────────────────────────────┘
 ```
 
@@ -202,7 +202,7 @@ gpui/
 | `~/.config/dicto/dicts/<stem>.mdx` (and `.mdd`) | Manually-imported dictionaries (flat in dicts/). |
 | `~/.config/dicto/dicts/*.mdx.fst` + `*.mdx.offsets` (and `.mdd.*`) | FST index + offset table built by `indexing`. |
 | `~/.config/dicto/settings.toml` | Enabled list + display order. |
-| `~/.config/dicto/catalog-cache.json` | Cached remote catalog (24h TTL). |
+| `~/.config/dicto/catalog-cache-v2.json` | Cached remote catalog (24h TTL). |
 | `/tmp/mdict-rs-cache/` | Decoded images + transcoded WAV clips. Wiped on reboot; safe to delete any time. |
 
 ## Where to start when something's wrong
