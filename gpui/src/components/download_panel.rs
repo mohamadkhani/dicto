@@ -613,3 +613,54 @@ fn finalize_install(urls: &[(String, PathBuf)], entry: &DictCatalogEntry) {
     crate::indexing::refresh_lookup_state();
     let _ = entry.write_version();
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry_with_id(id: &str) -> DictCatalogEntry {
+        serde_json::from_str(&format!(
+            r#"{{
+                "id": "{id}",
+                "name": "Test",
+                "description": "d",
+                "version": "2.0",
+                "lang_from": "en",
+                "lang_to": "en",
+                "license": "MIT",
+                "files": [{{ "filename": "test.mdx", "size_bytes": 1, "sha256": "" }}]
+            }}"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn install_status_from_matches_catalog_status_rules() {
+        let entry = entry_with_id("dicto-status-unit-test");
+        assert_eq!(
+            install_status_from(None, &entry),
+            InstallStatus::NotInstalled
+        );
+        assert_eq!(
+            install_status_from(Some("1.0"), &entry),
+            InstallStatus::UpdateAvailable
+        );
+        assert_eq!(
+            install_status_from(Some(""), &entry),
+            InstallStatus::UpdateAvailable
+        );
+        assert_eq!(
+            install_status_from(Some("2.0"), &entry),
+            InstallStatus::UpToDate
+        );
+    }
+
+    #[test]
+    fn read_installed_versions_reports_missing_as_none() {
+        let entry = entry_with_id("dicto-not-installed-unit-test");
+        let map = read_installed_versions(std::slice::from_ref(&entry));
+        if !entry.install_dir().join(".version").exists() {
+            assert_eq!(map.get(&entry.id), Some(&None));
+        }
+    }
+}

@@ -507,25 +507,25 @@ pub fn apply_save(state: &Entity<DictState>, cx: &mut gpui::App) {
     let edited = state.read(cx).dictionaries.clone();
     let executor = cx.background_executor().clone();
 
-    // Preserve telemetry consent + installation_id: start from the current
-    // on-disk settings and overwrite only the dictionary list. (A bare
-    // `Settings { dictionaries }` would wipe consent back to Undecided and
-    // null the install id on every Save.)
-    let mut new_settings = mdict_rs::settings::current();
-    new_settings.dictionaries = edited;
-    if let Err(e) = mdict_rs::settings::update(new_settings) {
-        warn!("settings: save failed: {e}");
-        return;
-    }
-    dicto_telemetry::get().track(dicto_telemetry::Event::SettingsChanged {
-        change: dicto_telemetry::SettingsChange::DictionaryList,
-    });
-    mdict_rs::config::reset_pools();
-    info!("settings: pools reset, kicking off background reindex");
-
-    let mdx = mdict_rs::settings::enabled_mdx();
     executor
         .spawn(async move {
+            // Preserve telemetry consent + installation_id: start from the
+            // current on-disk settings and overwrite only the dictionary list.
+            // (A bare `Settings { dictionaries }` would wipe consent back to
+            // Undecided and null the install id on every Save.)
+            let mut new_settings = mdict_rs::settings::current();
+            new_settings.dictionaries = edited;
+            if let Err(e) = mdict_rs::settings::update(new_settings) {
+                warn!("settings: save failed: {e}");
+                return;
+            }
+            dicto_telemetry::get().track(dicto_telemetry::Event::SettingsChanged {
+                change: dicto_telemetry::SettingsChange::DictionaryList,
+            });
+            mdict_rs::config::reset_pools();
+            info!("settings: pools reset, kicking off background reindex");
+
+            let mdx = mdict_rs::settings::enabled_mdx();
             for path in mdx {
                 if let Some(dict) = mdict_rs::formats::detect(&path)
                     && let Err(e) = dict.build_index(false)

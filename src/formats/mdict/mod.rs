@@ -126,34 +126,37 @@ pub struct HeaderSummary {
     pub stylesheet: String,
 }
 
-static HEADER_CACHE: std::sync::LazyLock<
-    RwLock<std::collections::HashMap<PathBuf, HeaderSummary>>,
-> = std::sync::LazyLock::new(|| RwLock::new(std::collections::HashMap::new()));
+/// Cached header plus the file identity it was read from, so a replaced or
+/// truncated file is re-read instead of serving a stale summary.
+struct CachedHeader {
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+    summary: HeaderSummary,
+}
 
-fn read_header_summary(mdx_path: &str, stem: &str) -> HeaderSummary {
-    let default = HeaderSummary {
-        title: stem.to_string(),
-        ..Default::default()
-    };
-    let Ok(mut file) = File::open(mdx_path) else {
-        return default;
-    };
+static HEADER_CACHE: std::sync::LazyLock<RwLock<std::collections::HashMap<PathBuf, CachedHeader>>> =
+    std::sync::LazyLock::new(|| RwLock::new(std::collections::HashMap::new()));
+
+/// Upper bound for the header length prefix. Real MDX headers are a few KB;
+/// anything larger means a corrupt or non-MDX file, and we must not
+/// allocate that many bytes.
+const MAX_HEADER_BYTES: usize = 4 * 1024 * 1024;
+
+fn read_header_summary(mdx_path: &str, stem: &str) -> Option<HeaderSummary> {
+    let mut file = File::open(mdx_path).ok()?;
+    let file_len = file.metadata().ok()?.len();
     // Read only the length prefix + header. The header sits at the start of
     // every MDX, so avoid `fs::read` on files that can be hundreds of MB.
     let mut len_buf = [0u8; 4];
-    if std::io::Read::read_exact(&mut file, &mut len_buf).is_err() {
-        return default;
-    }
+    std::io::Read::read_exact(&mut file, &mut len_buf).ok()?;
     let len = u32::from_be_bytes(len_buf) as usize;
-    let mut buf = vec![0u8; len];
-    if std::io::Read::read_exact(&mut file, &mut buf).is_err() {
-        return default;
+    if len > MAX_HEADER_BYTES || len as u64 > file_len.saturating_sub(4) {
+        return None;
     }
+    let mut buf = vec![0u8; len];
+    std::io::Read::read_exact(&mut file, &mut buf).ok()?;
     use encoding::{DecoderTrap, Encoding, all::UTF_16LE};
-    let xml = match UTF_16LE.decode(&buf, DecoderTrap::Strict) {
-        Ok(s) => s,
-        Err(_) => return default,
-    };
+    let xml = UTF_16LE.decode(&buf, DecoderTrap::Strict).ok()?;
     let attrs = parse_attrs(&xml);
     let title = attrs
         .get("Title")
@@ -166,7 +169,7 @@ fn read_header_summary(mdx_path: &str, stem: &str) -> HeaderSummary {
         .map(|raw| header_stylesheet_to_css(raw))
         .unwrap_or_default();
     let description = attrs.get("Description").cloned().unwrap_or_default();
-    HeaderSummary {
+    Some(HeaderSummary {
         title,
         encoding: attrs.get("Encoding").cloned().unwrap_or_default(),
         version: attrs
@@ -176,30 +179,56 @@ fn read_header_summary(mdx_path: &str, stem: &str) -> HeaderSummary {
             .unwrap_or(0) as u8,
         description: clean_description(&description),
         stylesheet,
-    }
+    })
 }
 
-/// Header fields for `mdx_path`, cached after the first read. Never
-/// re-reads the file while the entry is cached (see `rescan_headers` to
-/// pick up replaced dictionaries).
+/// Header fields for `mdx_path`, cached after the first read. The cache
+/// entry is reused only while the file's modified time and size are
+/// unchanged, so a replaced file is picked up automatically. Unreadable
+/// files are not cached.
 pub fn header_summary(mdx_path: &str) -> HeaderSummary {
     let key = PathBuf::from(mdx_path);
-    if let Some(hit) = HEADER_CACHE.read().ok().and_then(|c| c.get(&key).cloned()) {
-        return hit;
-    }
     let stem = key
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or(mdx_path)
         .to_string();
-    let summary = read_header_summary(mdx_path, &stem);
+    let default = HeaderSummary {
+        title: stem.clone(),
+        ..Default::default()
+    };
+
+    let meta = std::fs::metadata(&key).ok();
+    let modified = meta.as_ref().and_then(|m| m.modified().ok());
+    let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+
+    if let Some(hit) = HEADER_CACHE
+        .read()
+        .ok()
+        .and_then(|c| c.get(&key).map(|h| (h.modified, h.len, h.summary.clone())))
+        && hit.0 == modified
+        && hit.1 == len
+    {
+        return hit.2;
+    }
+
+    let Some(summary) = read_header_summary(mdx_path, &stem) else {
+        return default;
+    };
     if let Ok(mut cache) = HEADER_CACHE.write() {
-        cache.insert(key, summary.clone());
+        cache.insert(
+            key,
+            CachedHeader {
+                modified,
+                len,
+                summary: summary.clone(),
+            },
+        );
     }
     summary
 }
 
-/// Drop cached headers for `mdx_path` (e.g. after a download replaced it).
+/// Drop the cached header for `mdx_path` (e.g. after a download replaced it).
 pub fn invalidate_header_cache(mdx_path: &str) {
     if let Ok(mut cache) = HEADER_CACHE.write() {
         cache.remove(&PathBuf::from(mdx_path));
@@ -863,4 +892,56 @@ fn candidate_keys(key: &str) -> Vec<String> {
     }
     v.push(format!("/{key}"));
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Minimal MDX header: big-endian length prefix + UTF-16LE XML.
+    fn write_fake_mdx(path: &std::path::Path, title: &str) {
+        let xml = format!(
+            "<Dictionary GeneratedByEngineVersion=\"2.0\" Encoding=\"UTF-8\" Title=\"{title}\"/>"
+        );
+        let mut bytes = ((xml.encode_utf16().count() * 2) as u32)
+            .to_be_bytes()
+            .to_vec();
+        for unit in xml.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn header_summary_picks_up_a_replaced_file() {
+        let dir = std::env::temp_dir().join(format!("dicto-header-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("replaced.mdx");
+        let key = path.to_string_lossy().to_string();
+
+        write_fake_mdx(&path, "Old Title");
+        assert_eq!(header_summary(&key).title, "Old Title");
+
+        write_fake_mdx(&path, "New Title With Different Length");
+        assert_eq!(
+            header_summary(&key).title,
+            "New Title With Different Length"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn corrupt_header_length_does_not_allocate_or_panic() {
+        let dir = std::env::temp_dir().join(format!("dicto-header-corrupt-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("corrupt.mdx");
+        let key = path.to_string_lossy().to_string();
+        std::fs::write(&path, [0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0]).unwrap();
+
+        assert_eq!(header_summary(&key).title, "corrupt");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

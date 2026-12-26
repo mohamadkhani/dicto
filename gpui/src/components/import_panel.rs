@@ -517,6 +517,9 @@ pub fn start_import(paths: Vec<PathBuf>, state: Entity<DictState>, cx: &mut gpui
                 }
 
                 let dest_str = dest_path.to_string_lossy().to_string();
+                // The copy may have replaced an existing dictionary; drop its
+                // cached header so the new title/stylesheet are used.
+                mdict_rs::formats::mdict::invalidate_header_cache(&dest_str);
 
                 let is_mdd = dest_path
                     .extension()
