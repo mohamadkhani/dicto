@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use gpui::{
     AppContext as _, AsyncApp, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
     SharedString, StatefulInteractiveElement, Styled, Window, div, px,
@@ -89,6 +91,7 @@ fn catalog_list(
 ) -> gpui::AnyElement {
     let download_status = state.read(cx).download_status.clone();
     let active_download = state.read(cx).download_active_id.clone();
+    let installed_versions = state.read(cx).installed_dict_versions.clone();
     let status_child: Option<gpui::AnyElement> = download_status_bar(&download_status);
 
     v_flex()
@@ -110,7 +113,13 @@ fn catalog_list(
                 .overflow_y_scrollbar()
                 .children(entries.iter().map(|entry| {
                     let is_active = active_download.as_deref() == Some(&entry.id);
-                    catalog_row(state.clone(), entry, is_active, &download_status)
+                    catalog_row(
+                        state.clone(),
+                        entry,
+                        is_active,
+                        &download_status,
+                        installed_versions.get(&entry.id).cloned().flatten(),
+                    )
                 })),
         )
         .into_any_element()
@@ -176,6 +185,7 @@ fn catalog_row(
     entry: &DictCatalogEntry,
     is_active: bool,
     download_status: &DictDownloadStatus,
+    installed_version: Option<String>,
 ) -> gpui::AnyElement {
     let lang_pair = if entry.lang_from == entry.lang_to {
         entry.lang_from.to_uppercase()
@@ -190,7 +200,7 @@ fn catalog_row(
     let entry_id = entry.id.clone();
     let entry_name = entry.name.clone();
 
-    let status = entry.install_status();
+    let status = install_status_from(installed_version.as_deref(), entry);
 
     let is_downloading =
         matches!(download_status, DictDownloadStatus::Downloading { .. }) && is_active;
@@ -363,23 +373,41 @@ fn trigger_catalog_load(state: Entity<DictState>, cx: &mut gpui::App) {
     });
 
     cx.spawn(async move |cx: &mut AsyncApp| {
-        let result = catalog::fetch_catalog();
+        // `fetch_catalog` is a blocking HTTP client (and reads/writes disk),
+        // and the install-status scan stats every catalog target; both run
+        // on the background executor, never on the UI thread.
+        let result = cx
+            .background_executor()
+            .spawn(async { catalog::fetch_catalog() })
+            .await;
 
-        cx.update(|cx| {
-            cx.update_entity(&state, |s, cx| match result {
-                Ok(cat) => {
-                    s.catalog = CatalogState::Loaded {
-                        base_url: cat.base_url,
-                        entries: cat.dictionaries,
-                    };
-                    cx.notify();
-                }
-                Err(e) => {
-                    s.catalog = CatalogState::Error(e.to_string());
-                    cx.notify();
-                }
-            });
-        });
+        match result {
+            Ok(cat) => {
+                let entries_for_scan = cat.dictionaries.clone();
+                let installed_versions = cx
+                    .background_executor()
+                    .spawn(async move { read_installed_versions(&entries_for_scan) })
+                    .await;
+                cx.update(|cx| {
+                    cx.update_entity(&state, |s, cx| {
+                        s.catalog = CatalogState::Loaded {
+                            base_url: cat.base_url,
+                            entries: cat.dictionaries,
+                        };
+                        s.installed_dict_versions = installed_versions;
+                        cx.notify();
+                    });
+                });
+            }
+            Err(e) => {
+                cx.update(|cx| {
+                    cx.update_entity(&state, |s, cx| {
+                        s.catalog = CatalogState::Error(e.to_string());
+                        cx.notify();
+                    });
+                });
+            }
+        }
     })
     .detach();
 }
@@ -418,6 +446,7 @@ fn start_download(entry_id: &str, state: &Entity<DictState>, cx: &mut gpui::App)
     let poll_progress = progress.clone();
     let poll_state = state.clone();
     let dict_entry = entry.clone();
+    let catalog_entries = entries.clone();
 
     // Spawn a timer that polls shared progress and updates the UI
     let timer_handle = cx.spawn(async move |cx: &mut AsyncApp| {
@@ -462,48 +491,29 @@ fn start_download(entry_id: &str, state: &Entity<DictState>, cx: &mut gpui::App)
 
         match result {
             Ok(()) => {
-                let mdx_paths: Vec<std::path::PathBuf> = urls
-                    .iter()
-                    .map(|(_, p)| p.clone())
-                    .filter(|p| {
-                        p.extension()
-                            .map(|e| e.eq_ignore_ascii_case("mdx"))
-                            .unwrap_or(false)
+                // Settings write, indexing, registry reload and stylesheet
+                // loading are all blocking file I/O; keep them off the UI
+                // thread that drives this future.
+                let bg_urls = urls.clone();
+                let bg_entry = dict_entry.clone();
+                let installed_versions = cx
+                    .background_executor()
+                    .spawn(async move {
+                        finalize_install(&bg_urls, &bg_entry);
+                        read_installed_versions(&catalog_entries)
                     })
-                    .collect();
-
-                for path in &mdx_paths {
-                    let dest_str = path.to_string_lossy().to_string();
-                    let mut settings = mdict_rs::settings::current();
-                    if !settings.dictionaries.iter().any(|d| d.path == dest_str) {
-                        settings.dictionaries.push(mdict_rs::settings::DictEntry {
-                            path: dest_str.clone(),
-                            enabled: true,
-                            short_name: String::new(),
-                        });
-                        let _ = mdict_rs::settings::update(settings);
-                    }
-                    mdict_rs::config::reset_pools();
-
-                    let idx_path = dest_str.clone();
-                    cx.background_executor()
-                        .spawn(async move {
-                            if let Some(dict) = mdict_rs::formats::detect(&idx_path) {
-                                let _ = dict.build_index(false);
-                            }
-                        })
-                        .await;
-                }
-
-                mdict_rs::registry::reload();
-                crate::indexing::load_stylesheets();
-                let _ = dict_entry.write_version();
+                    .await;
+                let dictionaries = cx
+                    .background_executor()
+                    .spawn(async { mdict_rs::settings::current().dictionaries })
+                    .await;
 
                 cx.update(|cx| {
                     cx.update_entity(&state_clone, |s, cx| {
                         s.download_status = DictDownloadStatus::Done;
                         s.download_active_id = None;
-                        s.dictionaries = mdict_rs::settings::current().dictionaries;
+                        s.dictionaries = dictionaries;
+                        s.installed_dict_versions = installed_versions;
                         cx.notify();
                     });
                 });
@@ -520,4 +530,137 @@ fn start_download(entry_id: &str, state: &Entity<DictState>, cx: &mut gpui::App)
         }
     })
     .detach();
+}
+
+/// Compute a row's install status from the cached installed-version map
+/// without touching the disk. `install_status` in `catalog` checks file
+/// existence for legacy installs; the background scan records those as
+/// `Some("")` so the same rules apply here.
+fn install_status_from(installed_version: Option<&str>, entry: &DictCatalogEntry) -> InstallStatus {
+    match installed_version {
+        Some(v) if v == entry.version => InstallStatus::UpToDate,
+        Some(_) => InstallStatus::UpdateAvailable,
+        None => InstallStatus::NotInstalled,
+    }
+}
+
+/// Snapshot of install state for every catalog entry: `Some(version)` when
+/// installed (empty string for a legacy install without a `.version`
+/// file), `None` when not installed. Blocking (filesystem); run on the
+/// background executor.
+pub fn read_installed_versions(
+    entries: &[DictCatalogEntry],
+) -> std::collections::HashMap<String, Option<String>> {
+    entries
+        .iter()
+        .map(|e| {
+            let version = match e.install_status() {
+                InstallStatus::NotInstalled => None,
+                InstallStatus::UpToDate => Some(e.version.clone()),
+                InstallStatus::UpdateAvailable => Some(
+                    std::fs::read_to_string(e.install_dir().join(".version"))
+                        .map(|v| v.trim().to_string())
+                        .unwrap_or_default(),
+                ),
+            };
+            (e.id.clone(), version)
+        })
+        .collect()
+}
+
+/// Register the downloaded MDX files, build their indexes, reload the
+/// registry + stylesheets, and write the version marker. Blocking: run on
+/// the background executor.
+fn finalize_install(urls: &[(String, PathBuf)], entry: &DictCatalogEntry) {
+    let mdx_paths: Vec<PathBuf> = urls
+        .iter()
+        .map(|(_, p)| p.clone())
+        .filter(|p| {
+            p.extension()
+                .map(|e| e.eq_ignore_ascii_case("mdx"))
+                .unwrap_or(false)
+        })
+        .collect();
+
+    let mut settings = mdict_rs::settings::current();
+    let mut changed = false;
+    for path in &mdx_paths {
+        let dest_str = path.to_string_lossy().to_string();
+        mdict_rs::formats::mdict::invalidate_header_cache(&dest_str);
+        if !settings.dictionaries.iter().any(|d| d.path == dest_str) {
+            settings.dictionaries.push(mdict_rs::settings::DictEntry {
+                path: dest_str.clone(),
+                enabled: true,
+                short_name: String::new(),
+            });
+            changed = true;
+        }
+    }
+    if changed {
+        let _ = mdict_rs::settings::update(settings);
+    }
+    mdict_rs::config::reset_pools();
+
+    for path in &mdx_paths {
+        let dest_str = path.to_string_lossy().to_string();
+        if let Some(dict) = mdict_rs::formats::detect(&dest_str)
+            && let Err(e) = dict.build_index(false)
+        {
+            tracing::warn!("download_panel: index failed for {dest_str}: {e}");
+        }
+    }
+
+    crate::indexing::refresh_lookup_state();
+    let _ = entry.write_version();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry_with_id(id: &str) -> DictCatalogEntry {
+        serde_json::from_str(&format!(
+            r#"{{
+                "id": "{id}",
+                "name": "Test",
+                "description": "d",
+                "version": "2.0",
+                "lang_from": "en",
+                "lang_to": "en",
+                "license": "MIT",
+                "files": [{{ "filename": "test.mdx", "size_bytes": 1, "sha256": "" }}]
+            }}"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn install_status_from_matches_catalog_status_rules() {
+        let entry = entry_with_id("dicto-status-unit-test");
+        assert_eq!(
+            install_status_from(None, &entry),
+            InstallStatus::NotInstalled
+        );
+        assert_eq!(
+            install_status_from(Some("1.0"), &entry),
+            InstallStatus::UpdateAvailable
+        );
+        assert_eq!(
+            install_status_from(Some(""), &entry),
+            InstallStatus::UpdateAvailable
+        );
+        assert_eq!(
+            install_status_from(Some("2.0"), &entry),
+            InstallStatus::UpToDate
+        );
+    }
+
+    #[test]
+    fn read_installed_versions_reports_missing_as_none() {
+        let entry = entry_with_id("dicto-not-installed-unit-test");
+        let map = read_installed_versions(std::slice::from_ref(&entry));
+        if !entry.install_dir().join(".version").exists() {
+            assert_eq!(map.get(&entry.id), Some(&None));
+        }
+    }
 }
