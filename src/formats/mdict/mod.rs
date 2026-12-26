@@ -113,63 +113,109 @@ fn read_entry(
 
 // ── header stylesheet extraction ─────────────────────────────────────────────
 
+/// Everything the UI needs from an MDX header, decoded once and cached
+/// per file. Reading the header means opening the file and decoding its
+/// UTF-16 XML, so callers on the render path must go through this cache
+/// instead of re-parsing on every frame.
+#[derive(Debug, Clone, Default)]
+pub struct HeaderSummary {
+    pub title: String,
+    pub encoding: String,
+    pub version: u8,
+    pub description: String,
+    pub stylesheet: String,
+}
+
+static HEADER_CACHE: std::sync::LazyLock<
+    RwLock<std::collections::HashMap<PathBuf, HeaderSummary>>,
+> = std::sync::LazyLock::new(|| RwLock::new(std::collections::HashMap::new()));
+
+fn read_header_summary(mdx_path: &str, stem: &str) -> HeaderSummary {
+    let default = HeaderSummary {
+        title: stem.to_string(),
+        ..Default::default()
+    };
+    let Ok(mut file) = File::open(mdx_path) else {
+        return default;
+    };
+    // Read only the length prefix + header. The header sits at the start of
+    // every MDX, so avoid `fs::read` on files that can be hundreds of MB.
+    let mut len_buf = [0u8; 4];
+    if std::io::Read::read_exact(&mut file, &mut len_buf).is_err() {
+        return default;
+    }
+    let len = u32::from_be_bytes(len_buf) as usize;
+    let mut buf = vec![0u8; len];
+    if std::io::Read::read_exact(&mut file, &mut buf).is_err() {
+        return default;
+    }
+    use encoding::{DecoderTrap, Encoding, all::UTF_16LE};
+    let xml = match UTF_16LE.decode(&buf, DecoderTrap::Strict) {
+        Ok(s) => s,
+        Err(_) => return default,
+    };
+    let attrs = parse_attrs(&xml);
+    let title = attrs
+        .get("Title")
+        .filter(|t| !t.trim().is_empty())
+        .cloned()
+        .unwrap_or_else(|| stem.to_string());
+    let stylesheet = attrs
+        .get("StyleSheet")
+        .filter(|raw| !raw.trim().is_empty())
+        .map(|raw| header_stylesheet_to_css(raw))
+        .unwrap_or_default();
+    let description = attrs.get("Description").cloned().unwrap_or_default();
+    HeaderSummary {
+        title,
+        encoding: attrs.get("Encoding").cloned().unwrap_or_default(),
+        version: attrs
+            .get("GeneratedByEngineVersion")
+            .and_then(|v| v.trim().chars().next())
+            .and_then(|c| c.to_digit(10))
+            .unwrap_or(0) as u8,
+        description: clean_description(&description),
+        stylesheet,
+    }
+}
+
+/// Header fields for `mdx_path`, cached after the first read. Never
+/// re-reads the file while the entry is cached (see `rescan_headers` to
+/// pick up replaced dictionaries).
+pub fn header_summary(mdx_path: &str) -> HeaderSummary {
+    let key = PathBuf::from(mdx_path);
+    if let Some(hit) = HEADER_CACHE.read().ok().and_then(|c| c.get(&key).cloned()) {
+        return hit;
+    }
+    let stem = key
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(mdx_path)
+        .to_string();
+    let summary = read_header_summary(mdx_path, &stem);
+    if let Ok(mut cache) = HEADER_CACHE.write() {
+        cache.insert(key, summary.clone());
+    }
+    summary
+}
+
+/// Drop cached headers for `mdx_path` (e.g. after a download replaced it).
+pub fn invalidate_header_cache(mdx_path: &str) {
+    if let Ok(mut cache) = HEADER_CACHE.write() {
+        cache.remove(&PathBuf::from(mdx_path));
+    }
+}
+
 /// Read the MDX header and return the CSS derived from its `StyleSheet` attribute.
 /// Returns an empty string if the file cannot be read or has no stylesheet.
 pub fn mdx_header_stylesheet(mdx_path: &str) -> String {
-    let Ok(data) = std::fs::read(mdx_path) else {
-        return String::new();
-    };
-    let len = match data.get(0..4) {
-        Some(b) => u32::from_be_bytes(b.try_into().unwrap()) as usize,
-        None => return String::new(),
-    };
-    let buf = match data.get(4..4 + len) {
-        Some(b) => b,
-        None => return String::new(),
-    };
-    use encoding::{DecoderTrap, Encoding, all::UTF_16LE};
-    let xml = match UTF_16LE.decode(buf, DecoderTrap::Strict) {
-        Ok(s) => s,
-        Err(_) => return String::new(),
-    };
-    let attrs = parse_attrs(&xml);
-    match attrs.get("StyleSheet") {
-        Some(raw) if !raw.trim().is_empty() => header_stylesheet_to_css(raw),
-        _ => String::new(),
-    }
+    header_summary(mdx_path).stylesheet
 }
 
 /// Read the MDX header and return the `Title` attribute.
 /// Returns the file stem if the file cannot be read or has no Title.
 pub fn mdx_header_title(mdx_path: &str) -> String {
-    let stem = PathBuf::from(mdx_path)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or(mdx_path)
-        .to_string();
-
-    let Ok(data) = std::fs::read(mdx_path) else {
-        return stem;
-    };
-    let len = match data.get(0..4) {
-        Some(b) => u32::from_be_bytes(b.try_into().unwrap()) as usize,
-        None => return stem,
-    };
-    let buf = match data.get(4..4 + len) {
-        Some(b) => b,
-        None => return stem,
-    };
-    use encoding::{DecoderTrap, Encoding, all::UTF_16LE};
-    let xml = match UTF_16LE.decode(buf, DecoderTrap::Strict) {
-        Ok(s) => s,
-        Err(_) => return stem,
-    };
-    let attrs = parse_attrs(&xml);
-    attrs
-        .get("Title")
-        .filter(|t| !t.trim().is_empty())
-        .cloned()
-        .unwrap_or(stem)
+    header_summary(mdx_path).title
 }
 
 /// Lightweight header metadata (no full Dictionary instance needed).
@@ -181,37 +227,11 @@ pub struct HeaderMeta {
 
 /// Read encoding, version, description from the MDX header.
 pub fn mdx_header_info(mdx_path: &str) -> HeaderMeta {
-    let default = HeaderMeta {
-        encoding: String::new(),
-        version: 0,
-        description: String::new(),
-    };
-    let Ok(data) = std::fs::read(mdx_path) else {
-        return default;
-    };
-    let len = match data.get(0..4) {
-        Some(b) => u32::from_be_bytes(b.try_into().unwrap()) as usize,
-        None => return default,
-    };
-    let buf = match data.get(4..4 + len) {
-        Some(b) => b,
-        None => return default,
-    };
-    use encoding::{DecoderTrap, Encoding, all::UTF_16LE};
-    let xml = match UTF_16LE.decode(buf, DecoderTrap::Strict) {
-        Ok(s) => s,
-        Err(_) => return default,
-    };
-    let attrs = parse_attrs(&xml);
-    let description = attrs.get("Description").cloned().unwrap_or_default();
+    let h = header_summary(mdx_path);
     HeaderMeta {
-        encoding: attrs.get("Encoding").cloned().unwrap_or_default(),
-        version: attrs
-            .get("GeneratedByEngineVersion")
-            .and_then(|v| v.trim().chars().next())
-            .and_then(|c| c.to_digit(10))
-            .unwrap_or(0) as u8,
-        description: clean_description(&description),
+        encoding: h.encoding,
+        version: h.version,
+        description: h.description,
     }
 }
 
@@ -357,19 +377,9 @@ impl MdxDictionary {
             .unwrap_or(mdx_path)
             .to_string();
 
-        // Read header to get the display title.
-        let display_name = std::fs::read(mdx_path)
-            .ok()
-            .and_then(|data| {
-                let len = u32::from_be_bytes(data.get(0..4)?.try_into().ok()?) as usize;
-                let buf = data.get(4..4 + len)?;
-                use encoding::{DecoderTrap, Encoding, all::UTF_16LE};
-                let xml = UTF_16LE.decode(buf, DecoderTrap::Strict).ok()?;
-                let attrs = parser::header::parse_attrs(&xml);
-                attrs.get("Title").cloned()
-            })
-            .filter(|t| !t.trim().is_empty())
-            .unwrap_or_else(|| stem.clone());
+        // Header is read by `header_summary` (cached per path), so repeated
+        // `detect` calls during registry reloads only stat the file.
+        let display_name = header_summary(mdx_path).title;
 
         let auto_short = if display_name.len() <= 25 {
             display_name.clone()

@@ -104,6 +104,10 @@ pub struct DictState {
     pub catalog: CatalogState,
     pub download_status: DictDownloadStatus,
     pub download_active_id: Option<String>,
+    /// Cached `.version` marker per catalog entry id. Refreshed on the
+    /// background executor so the catalog list never stats the disk while
+    /// rendering.
+    pub installed_dict_versions: std::collections::HashMap<String, Option<String>>,
 
     /// Quick Translate settings snapshot (loaded from disk, editable in UI).
     pub quick_translate: QuickTranslateSettings,
@@ -353,6 +357,7 @@ impl DictState {
             catalog: CatalogState::Idle,
             download_status: DictDownloadStatus::Idle,
             download_active_id: None,
+            installed_dict_versions: std::collections::HashMap::new(),
             quick_translate: qt_settings,
             word_lookup: wl_settings,
             hotkey_backend: backend,

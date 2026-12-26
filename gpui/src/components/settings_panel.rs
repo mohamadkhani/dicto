@@ -533,14 +533,10 @@ pub fn apply_save(state: &Entity<DictState>, cx: &mut gpui::App) {
                     warn!("reindex failed for {path}: {e}");
                 }
             }
-            mdict_rs::registry::reload();
-            crate::indexing::load_stylesheets();
+            crate::indexing::refresh_lookup_state();
             info!("settings: background reindex complete");
         })
         .detach();
 
-    cx.update_entity(state, |s, cx| {
-        s.dictionaries = mdict_rs::settings::current().dictionaries;
-        cx.notify();
-    });
+    crate::indexing::sync_dictionaries(state.clone(), cx);
 }
