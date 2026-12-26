@@ -933,6 +933,26 @@ mod tests {
     }
 
     #[test]
+    fn invalidate_header_cache_forces_a_reread() {
+        let dir =
+            std::env::temp_dir().join(format!("dicto-header-invalidate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("invalidate.mdx");
+        let key = path.to_string_lossy().to_string();
+
+        write_fake_mdx(&path, "Before Invalidate");
+        assert_eq!(header_summary(&key).title, "Before Invalidate");
+
+        // Overwrite with the same length so mtime+size alone is not a reliable
+        // signal; invalidation must drop the entry regardless.
+        write_fake_mdx(&path, "After Invalidat!e");
+        invalidate_header_cache(&key);
+        assert_eq!(header_summary(&key).title, "After Invalidat!e");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn corrupt_header_length_does_not_allocate_or_panic() {
         let dir = std::env::temp_dir().join(format!("dicto-header-corrupt-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

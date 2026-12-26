@@ -1,6 +1,6 @@
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AppContext as _, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    AppContext as _, AsyncApp, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
     SharedString, StatefulInteractiveElement, Styled, div, px,
 };
 use gpui_component::{Sizable, WindowExt, h_flex, input::Input, scroll::ScrollableElement, v_flex};
@@ -505,38 +505,54 @@ fn arrow_button(
 /// any newly enabled dictionary in the background.
 pub fn apply_save(state: &Entity<DictState>, cx: &mut gpui::App) {
     let edited = state.read(cx).dictionaries.clone();
-    let executor = cx.background_executor().clone();
+    let state = state.clone();
 
-    executor
-        .spawn(async move {
-            // Preserve telemetry consent + installation_id: start from the
-            // current on-disk settings and overwrite only the dictionary list.
-            // (A bare `Settings { dictionaries }` would wipe consent back to
-            // Undecided and null the install id on every Save.)
-            let mut new_settings = mdict_rs::settings::current();
-            new_settings.dictionaries = edited;
-            if let Err(e) = mdict_rs::settings::update(new_settings) {
-                warn!("settings: save failed: {e}");
-                return;
-            }
-            dicto_telemetry::get().track(dicto_telemetry::Event::SettingsChanged {
-                change: dicto_telemetry::SettingsChange::DictionaryList,
-            });
-            mdict_rs::config::reset_pools();
-            info!("settings: pools reset, kicking off background reindex");
-
-            let mdx = mdict_rs::settings::enabled_mdx();
-            for path in mdx {
-                if let Some(dict) = mdict_rs::formats::detect(&path)
-                    && let Err(e) = dict.build_index(false)
-                {
-                    warn!("reindex failed for {path}: {e}");
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        // Save, push the saved list into the UI, then re-index — all in one
+        // background task so the UI never reads settings before the write
+        // has landed and never touches the disk itself.
+        let saved = cx
+            .background_executor()
+            .spawn(async move {
+                // Preserve telemetry consent + installation_id: start from the
+                // current on-disk settings and overwrite only the dictionary
+                // list. (A bare `Settings { dictionaries }` would wipe
+                // consent back to Undecided and null the install id on every
+                // Save.)
+                let mut new_settings = mdict_rs::settings::current();
+                new_settings.dictionaries = edited;
+                if let Err(e) = mdict_rs::settings::update(new_settings) {
+                    warn!("settings: save failed: {e}");
+                    return None;
                 }
-            }
-            crate::indexing::refresh_lookup_state();
-            info!("settings: background reindex complete");
-        })
-        .detach();
+                dicto_telemetry::get().track(dicto_telemetry::Event::SettingsChanged {
+                    change: dicto_telemetry::SettingsChange::DictionaryList,
+                });
+                mdict_rs::config::reset_pools();
+                info!("settings: pools reset, kicking off background reindex");
 
-    crate::indexing::sync_dictionaries(state.clone(), cx);
+                let dictionaries = mdict_rs::settings::current().dictionaries;
+                let mdx = mdict_rs::settings::enabled_mdx();
+                for path in mdx {
+                    if let Some(dict) = mdict_rs::formats::detect(&path)
+                        && let Err(e) = dict.build_index(false)
+                    {
+                        warn!("reindex failed for {path}: {e}");
+                    }
+                }
+                crate::indexing::refresh_lookup_state();
+                info!("settings: background reindex complete");
+                Some(dictionaries)
+            })
+            .await;
+
+        let Some(dictionaries) = saved else { return };
+        cx.update(|cx| {
+            cx.update_entity(&state, |s, cx| {
+                s.dictionaries = dictionaries;
+                cx.notify();
+            });
+        });
+    })
+    .detach();
 }

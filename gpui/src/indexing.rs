@@ -124,25 +124,6 @@ pub fn refresh_lookup_state() {
     load_stylesheets();
 }
 
-/// Background twin of `pending_indexes`: push the current enabled-dictionary
-/// list into `DictState` so the popup and window reflect it on the next
-/// frame without the UI thread reading settings from disk.
-pub fn sync_dictionaries(state: Entity<DictState>, cx: &mut gpui::App) {
-    cx.spawn(async move |cx: &mut AsyncApp| {
-        let dictionaries = cx
-            .background_executor()
-            .spawn(async { mdict_rs::settings::current().dictionaries })
-            .await;
-        cx.update(|app| {
-            app.update_entity(&state, |s, cx| {
-                s.dictionaries = dictionaries;
-                cx.notify();
-            });
-        });
-    })
-    .detach();
-}
-
 /// Build a per-dictionary stylesheet by combining three sources:
 /// (0) the `StyleSheet` attribute embedded in the `.mdx` header (class-based
 ///     inline formatting used by older dictionaries like WordNet 2.0)
