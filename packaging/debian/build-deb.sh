@@ -187,6 +187,9 @@ EOF
 
 install -m 644 "${REPO_ROOT}/packaging/arch/dicto.desktop" \
   "${PKG}/usr/share/applications/dicto.desktop"
+# Reverse-DNS app id for the XDG GlobalShortcuts portal (NoDisplay).
+install -m 644 "${REPO_ROOT}/packaging/arch/com.mohamad.dicto.desktop" \
+  "${PKG}/usr/share/applications/com.mohamad.dicto.desktop"
 install -m 644 "${REPO_ROOT}/assets/icon.svg" \
   "${PKG}/usr/share/icons/hicolor/scalable/apps/dicto.svg"
 

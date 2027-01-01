@@ -321,6 +321,13 @@ async fn portal_loop(
     //    connection the portal calls are made on (Registry.Register is
     //    per-connection).
     let conn = zbus::Connection::session().await?;
+    // GNOME resolves our app_id against a desktop entry in XDG_DATA_DIRS and
+    // rejects Registry.Register ("App info not found for 'com.mohamad.dicto'")
+    // when none exists. Packaged installs ship one; source/dev installs get
+    // it written here.
+    if let Err(e) = ensure_app_desktop_entry() {
+        warn!(error = %e, "portal: could not write app desktop entry");
+    }
     register_app_id(&conn).await?;
 
     let global_shortcuts = GlobalShortcuts::with_connection(conn).await?;
@@ -433,6 +440,77 @@ async fn bind_cycle(
     Ok((session, activated))
 }
 
+/// Write `$XDG_DATA_HOME/applications/com.mohamad.dicto.desktop` when no
+/// desktop entry with our app id exists in any XDG data directory yet.
+/// `NoDisplay=true` keeps it out of the app menu — the launcher entry is
+/// `dicto.desktop` (with `X-GNOME-UsesNotifications`-style packaging); this
+/// file exists solely so the portal can resolve the app id to app info.
+fn ensure_app_desktop_entry() -> std::io::Result<()> {
+    use std::path::PathBuf;
+
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let data_home = std::env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home.as_ref().map(|h| h.join(".local/share")));
+    let data_dirs =
+        std::env::var("XDG_DATA_DIRS").unwrap_or_else(|_| "/usr/local/share:/usr/share".into());
+
+    let file_name = format!("{APP_ID}.desktop");
+    let present = data_home
+        .iter()
+        .cloned()
+        .chain(
+            data_dirs
+                .split(':')
+                .filter(|d| !d.is_empty())
+                .map(PathBuf::from),
+        )
+        .any(|dir| dir.join("applications").join(&file_name).is_file());
+    if present {
+        return Ok(());
+    }
+
+    let Some(data_home) = data_home else {
+        return Err(std::io::Error::other("HOME is not set"));
+    };
+    let exe = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.canonicalize().ok())
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "dicto".to_string());
+    let path = data_home.join("applications").join(&file_name);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(&path, desktop_entry_contents(&exe))?;
+    info!(path = %path.display(), "portal: wrote app desktop entry");
+    Ok(())
+}
+
+/// Contents of the app-id desktop entry; `exec` is the binary to launch.
+fn desktop_entry_contents(exec: &str) -> String {
+    let exec = if exec.chars().any(char::is_whitespace) {
+        format!("\"{exec}\"")
+    } else {
+        exec.to_string()
+    };
+    format!(
+        "[Desktop Entry]\n\
+         Type=Application\n\
+         Name=Dicto\n\
+         GenericName=Dictionary\n\
+         Comment=Look up words in MDX dictionary files\n\
+         Exec={exec}\n\
+         Icon=dicto\n\
+         NoDisplay=true\n\
+         Terminal=false\n\
+         Categories=Office;Dictionary;\n\
+         StartupNotify=true\n\
+         StartupWMClass=dicto\n"
+    )
+}
+
 /// Typed proxy for the portal's host-side Registry interface.
 #[zbus::proxy(
     interface = "org.freedesktop.host.portal.Registry",
@@ -498,5 +576,15 @@ mod tests {
         assert_eq!(mgr.try_recv(), Some("quick_lookup".to_string()));
         assert_eq!(mgr.try_recv(), Some("quick_lookup".to_string()));
         assert_eq!(mgr.try_recv(), None);
+    }
+
+    #[test]
+    fn app_desktop_entry_names_the_app_id_and_hides_the_launcher() {
+        let entry = desktop_entry_contents("/opt/My Dicto/dicto");
+        assert!(entry.contains("Type=Application"));
+        assert!(entry.contains("Exec=\"/opt/My Dicto/dicto\""));
+        assert!(entry.contains("NoDisplay=true"));
+        let plain = desktop_entry_contents("/usr/bin/dicto");
+        assert!(plain.contains("Exec=/usr/bin/dicto\n"));
     }
 }

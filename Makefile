@@ -63,7 +63,10 @@ dev-install:
 	@mkdir -p $(PREFIX)/share/applications
 	@sed 's|^Exec=.*|Exec=$(PREFIX)/bin/dicto|' packaging/arch/dicto.desktop \
 		> $(PREFIX)/share/applications/dicto.desktop
-	@chmod 644 $(PREFIX)/share/applications/dicto.desktop
+	@sed 's|^Exec=.*|Exec=$(PREFIX)/bin/dicto|' packaging/arch/com.mohamad.dicto.desktop \
+		> $(PREFIX)/share/applications/com.mohamad.dicto.desktop
+	@chmod 644 $(PREFIX)/share/applications/dicto.desktop \
+		$(PREFIX)/share/applications/com.mohamad.dicto.desktop
 	@-update-desktop-database $(PREFIX)/share/applications 2>/dev/null || true
 	@-gtk-update-icon-cache -qtf $(PREFIX)/share/icons/hicolor 2>/dev/null || true
 	@echo "Installed: $(PREFIX)/bin/dicto"
@@ -73,6 +76,7 @@ dev-install:
 dev-uninstall:
 	@rm -f $(PREFIX)/bin/dicto \
 		$(PREFIX)/share/applications/dicto.desktop \
+		$(PREFIX)/share/applications/com.mohamad.dicto.desktop \
 		$(PREFIX)/share/icons/hicolor/scalable/apps/dicto.svg
 	@-update-desktop-database $(PREFIX)/share/applications 2>/dev/null || true
 	@echo "Removed dicto from $(PREFIX)"

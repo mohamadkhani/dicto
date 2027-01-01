@@ -735,6 +735,13 @@ fn attach_hotkey_managers(state: &Entity<DictState>, cx: &mut App) {
                     {
                         engine.set_hotkey_manager(Some(mgr));
                     }
+                    // Reconcile the OS shortcut layer now that the real
+                    // backend is known. `DictState::new` synced before any
+                    // manager was attached (backend "none"), which wrote
+                    // GNOME custom keybindings even when the XDG portal was
+                    // about to own the shortcuts — leaving both active would
+                    // fire every keypress twice.
+                    s.sync_os_bindings();
                 });
             });
         })
