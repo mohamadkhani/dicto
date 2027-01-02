@@ -489,7 +489,15 @@ pub fn start_import(paths: Vec<PathBuf>, state: Entity<DictState>, cx: &mut gpui
                     });
                 });
 
-                match std::fs::copy(&src_path, &dest_path) {
+                // Copy on the background executor: a single (M)DD can be
+                // hundreds of MB, and the UI thread drives this future.
+                let copy_src = src_path.clone();
+                let copy_dst = dest_path.clone();
+                match cx
+                    .background_executor()
+                    .spawn(async move { std::fs::copy(&copy_src, &copy_dst) })
+                    .await
+                {
                     Ok(bytes) => total_bytes = total_bytes.saturating_add(bytes),
                     Err(e) => {
                         dicto_telemetry::get().track(dicto_telemetry::Event::ErrorOccurred {
@@ -509,6 +517,9 @@ pub fn start_import(paths: Vec<PathBuf>, state: Entity<DictState>, cx: &mut gpui
                 }
 
                 let dest_str = dest_path.to_string_lossy().to_string();
+                // The copy may have replaced an existing dictionary; drop its
+                // cached header so the new title/stylesheet are used.
+                mdict_rs::formats::mdict::invalidate_header_cache(&dest_str);
 
                 let is_mdd = dest_path
                     .extension()
@@ -556,20 +567,27 @@ pub fn start_import(paths: Vec<PathBuf>, state: Entity<DictState>, cx: &mut gpui
                     });
                 });
 
-                cx.update(|_cx| {
-                    let mut settings = mdict_rs::settings::current();
-                    if !settings.dictionaries.iter().any(|d| d.path == dest_str) {
-                        settings.dictionaries.push(DictEntry {
-                            path: dest_str.clone(),
-                            enabled: true,
-                            short_name: String::new(),
-                        });
-                        if let Err(e) = mdict_rs::settings::update(settings) {
-                            warn!("import_panel: failed to update settings for {dest_str}: {e}");
+                // Register the dictionary off the UI thread: this reads and
+                // writes the settings file.
+                let register_path = dest_str.clone();
+                cx.background_executor()
+                    .spawn(async move {
+                        let mut settings = mdict_rs::settings::current();
+                        if !settings.dictionaries.iter().any(|d| d.path == register_path) {
+                            settings.dictionaries.push(DictEntry {
+                                path: register_path.clone(),
+                                enabled: true,
+                                short_name: String::new(),
+                            });
+                            if let Err(e) = mdict_rs::settings::update(settings) {
+                                warn!(
+                                    "import_panel: failed to update settings for {register_path}: {e}"
+                                );
+                            }
                         }
-                    }
-                    mdict_rs::config::reset_pools();
-                });
+                        mdict_rs::config::reset_pools();
+                    })
+                    .await;
 
                 let index_result = cx
                     .background_executor()
@@ -599,8 +617,9 @@ pub fn start_import(paths: Vec<PathBuf>, state: Entity<DictState>, cx: &mut gpui
                     continue;
                 }
 
-                mdict_rs::registry::reload();
-                indexing::load_stylesheets();
+                cx.background_executor()
+                    .spawn(async { indexing::refresh_lookup_state() })
+                    .await;
 
                 cx.update(|cx| {
                     cx.update_entity(&state, |s, cx| {
@@ -613,9 +632,13 @@ pub fn start_import(paths: Vec<PathBuf>, state: Entity<DictState>, cx: &mut gpui
             }
         }
 
+        let dictionaries = cx
+            .background_executor()
+            .spawn(async { mdict_rs::settings::current().dictionaries })
+            .await;
         cx.update(|cx| {
             cx.update_entity(&state, |s, cx| {
-                s.dictionaries = mdict_rs::settings::current().dictionaries;
+                s.dictionaries = dictionaries;
                 cx.notify();
             });
         });
@@ -625,7 +648,10 @@ pub fn start_import(paths: Vec<PathBuf>, state: Entity<DictState>, cx: &mut gpui
         // covers the whole batch (copy + index) from task start to here.
         // Size is total bytes copied, rounded to the nearest MB — rounding
         // breaks the precise size fingerprint while preserving perf signal.
-        let count = mdict_rs::settings::enabled_mdx().len();
+        let count = cx
+            .background_executor()
+            .spawn(async { mdict_rs::settings::enabled_mdx().len() })
+            .await;
         let size_mb = (total_bytes + 500_000) / 1_000_000;
         dicto_telemetry::get().track(dicto_telemetry::Event::DictionaryImported {
             count,

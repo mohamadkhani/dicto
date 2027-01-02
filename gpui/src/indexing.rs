@@ -20,24 +20,13 @@ pub fn spawn(state: Entity<DictState>, cx: &mut gpui::App) {
 }
 
 async fn run(state: Entity<DictState>, cx: &mut AsyncApp) {
-    // Collect pending dictionaries (paths only — we re-detect inside the
-    // background task so the `Box<dyn Dictionary>` doesn't need to cross
-    // thread boundaries through this future).
-    let pending: Vec<(String, String)> = mdict_rs::settings::enabled_mdx()
-        .into_iter()
-        .filter_map(|path| {
-            let dict = mdict_rs::formats::detect(&path)?;
-            if dict.index_ready() {
-                return None;
-            }
-            let name = Path::new(&path)
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or(&path)
-                .to_string();
-            Some((path, name))
-        })
-        .collect();
+    // Detect + `index_ready` touch the disk (each detect reads the whole
+    // MDX header), so do them on the background executor instead of the
+    // UI thread that drives this future.
+    let pending: Vec<(String, String)> = cx
+        .background_executor()
+        .spawn(async { pending_indexes() })
+        .await;
 
     let total = pending.len();
     if total == 0 {
@@ -81,8 +70,11 @@ async fn run(state: Entity<DictState>, cx: &mut AsyncApp) {
             });
         }
 
-        mdict_rs::registry::reload();
-        load_stylesheets();
+        // Reload registry + CSS off the UI thread: this opens every enabled
+        // dictionary (header + mmap) and may decompress CSS out of each MDD.
+        cx.background_executor()
+            .spawn(async { refresh_lookup_state() })
+            .await;
 
         cx.update(|app| {
             app.update_entity(&state, |s, cx| {
@@ -102,6 +94,34 @@ async fn run(state: Entity<DictState>, cx: &mut AsyncApp) {
     });
 
     info!("background indexing complete");
+}
+
+/// Enabled dictionaries that still need an index, as `(path, display stem)`.
+/// Disk-touching: call from a background executor, never the UI thread.
+pub fn pending_indexes() -> Vec<(String, String)> {
+    mdict_rs::settings::enabled_mdx()
+        .into_iter()
+        .filter_map(|path| {
+            let dict = mdict_rs::formats::detect(&path)?;
+            if dict.index_ready() {
+                return None;
+            }
+            let name = Path::new(&path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&path)
+                .to_string();
+            Some((path, name))
+        })
+        .collect()
+}
+
+/// Rebuild the global registry and stylesheets from what is currently on
+/// disk. Blocking (file reads + MDD decompression): call from a background
+/// executor, never the UI thread.
+pub fn refresh_lookup_state() {
+    mdict_rs::registry::reload();
+    load_stylesheets();
 }
 
 /// Build a per-dictionary stylesheet by combining three sources:
