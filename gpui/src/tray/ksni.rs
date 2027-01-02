@@ -9,7 +9,7 @@
 use std::sync::{Arc, Mutex, mpsc};
 
 use ksni::{
-    Category, Icon, ToolTip, Tray, TrayMethods,
+    Category, Icon, OfflineReason, ToolTip, Tray, TrayMethods,
     menu::{MenuItem, StandardItem},
 };
 
@@ -44,7 +44,16 @@ pub(super) fn spawn(
             };
 
             runtime.block_on(async move {
-                match tray.spawn().await {
+                // `assume_sni_available(true)`: at login (XDG autostart)
+                // Dicto starts before GNOME Shell has loaded the
+                // AppIndicator extension, so `org.kde.StatusNotifierWatcher`
+                // is not on the bus yet. ksni then treats the missing
+                // watcher as a soft error and watches for its owner to
+                // appear, re-registering the tray when it does. Without
+                // this, `spawn()` failed once and the tray stayed dead for
+                // the rest of the session, and closing/reopening the window
+                // could not help because the process kept running.
+                match tray.assume_sni_available(true).spawn().await {
                     Ok(handle) => {
                         tracing::info!("tray: ksni service spawned");
                         // The handle owns the background D-Bus task —
@@ -113,6 +122,14 @@ impl Tray for DictoTray {
             description: "Dictionary & quick translate".into(),
             ..Default::default()
         }
+    }
+
+    /// Keep waiting for the watcher (return `true`): the host may enable
+    /// the AppIndicator extension or restart the shell at any time, and
+    /// ksni re-registers the tray once the watcher is back.
+    fn watcher_offline(&self, reason: OfflineReason) -> bool {
+        tracing::info!("tray: StatusNotifierWatcher offline, waiting ({reason:?})");
+        true
     }
 
     fn on_activation_token(&mut self, token: String) {
