@@ -49,6 +49,11 @@ package() {
   install -Dm644 "$srcdir/dicto-${pkgver}/packaging/arch/dicto.desktop" \
     "$pkgdir/usr/share/applications/dicto.desktop"
 
+  # Reverse-DNS app id for the XDG GlobalShortcuts portal; NoDisplay, so it
+  # does not duplicate the launcher entry above.
+  install -Dm644 "$srcdir/dicto-${pkgver}/packaging/arch/com.mohamad.dicto.desktop" \
+    "$pkgdir/usr/share/applications/com.mohamad.dicto.desktop"
+
   install -Dm644 assets/icon.svg \
     "$pkgdir/usr/share/icons/hicolor/scalable/apps/dicto.svg"
 

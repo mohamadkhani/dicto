@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Dicto
+GenericName=Dictionary
+Comment=Look up words in MDX dictionary files
+Exec=dicto
+Icon=dicto
+NoDisplay=true
+Terminal=false
+Categories=Office;Dictionary;
+StartupNotify=true
+StartupWMClass=dicto

@@ -57,6 +57,9 @@ pub fn set_word_lookup_enabled(state: Entity<DictState>, enabled: bool, cx: &mut
                     engine.set_settings(s.word_lookup.clone());
                 }
                 s.word_lookup_registering = false;
+                // The attach may have switched backends (tray fallback →
+                // XDG portal); re-reconcile the OS shortcut layer.
+                s.sync_os_bindings();
                 cx.notify();
             });
         });
